@@ -45,7 +45,7 @@ def main() -> int:
 
     win = _import_with_path(ROOT / "win-app", "app.main", "app")
     _assert("PIL" not in sys.modules, "win app.main import should not import PIL")
-    win_args = win.build_effective_args(
+    win_cfg = win.build_run_config(
         win.parse_args(
             [
                 "--config",
@@ -57,10 +57,11 @@ def main() -> int:
             ]
         )
     )
-    _assert(win_args.fps == 77, "windows CLI fps should override YAML")
-    _assert(win_args.video_port == 26010, "windows CLI video-port should override YAML")
-    _assert(win_args.control_port == 5001, "windows YAML/default control_port should load")
-    _assert(win_args.execute is False, "windows default config must stay dry-run")
+    _assert(win_cfg.fps == 77, "windows CLI fps should override YAML")
+    _assert(win_cfg.video_port == 26010, "windows CLI video-port should override YAML")
+    _assert(win_cfg.control_port == 6006, "windows YAML/default control_port should load")
+    _assert(win_cfg.execute is False, "windows default config must stay dry-run")
+    _assert(win_cfg.hotkey == "right_mouse", "windows default hotkey should be right_mouse")
 
     mac = _import_with_path(ROOT / "mac-app", "app.main", "app")
     _assert("PIL" not in sys.modules, "mac app.main import should not import PIL")

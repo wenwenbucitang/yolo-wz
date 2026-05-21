@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import threading
 import time
-from typing import Optional, Sequence
+from dataclasses import dataclass
+from typing import Callable, Optional, Sequence
 
 from .common import MetricsRegistry, cfg_get, cfg_resolve, load_yaml_config
 from .executor import AimContext, DryRunExecutor, ExecutorLimits, WindowsSendInputExecutor
@@ -19,6 +21,36 @@ CLIENT_METRICS = (
     "control_age",
     "end_to_end",
 )
+
+
+@dataclass(slots=True)
+class RunConfig:
+    """All knobs needed to start one client session.
+
+    The CLI builds this from argparse + YAML; the GUI builds it directly
+    from form fields. Keeping it as a plain dataclass lets `run()` stay
+    UI-agnostic.
+    """
+
+    server: str
+    video_port: int
+    control_port: int
+    protocol: str = "tcp"
+    fps: float = 30.0
+    jpeg_quality: int = 72
+    roi: Optional[tuple[int, int, int, int]] = None
+    execute: bool = False
+    max_dx: float = 20.0
+    max_dy: float = 20.0
+    max_rate: float = 4000.0
+    deadzone_px: float = 1.0
+    watchdog_ms: float = 100.0
+    max_control_age_ms: float = 120.0
+    metrics_interval_s: float = 2.0
+    hotkey: Optional[str] = "right_mouse"
+
+
+LogFn = Callable[[str], None]
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -48,7 +80,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
+def build_run_config(raw: argparse.Namespace) -> RunConfig:
     config = load_yaml_config(raw.config)
     protocol = cfg_resolve(raw.protocol, config, "network.protocol", "udp")
     if protocol not in ("udp", "tcp"):
@@ -62,15 +94,21 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         print(f"[config] executor.type={executor_type!r} is not implemented; using dry-run")
     execute_from_config = executor_type == "sendinput"
 
-    return argparse.Namespace(
-        config=raw.config,
-        protocol=protocol,
+    roi_raw = cfg_resolve(raw.roi, config, "capture.roi", None)
+    roi: Optional[tuple[int, int, int, int]]
+    if roi_raw is None:
+        roi = None
+    else:
+        roi = (int(roi_raw[0]), int(roi_raw[1]), int(roi_raw[2]), int(roi_raw[3]))
+
+    return RunConfig(
         server=cfg_resolve(raw.server, config, "network.server_ip", "127.0.0.1"),
         video_port=int(cfg_resolve(raw.video_port, config, "network.video_port", 5000)),
         control_port=int(cfg_resolve(raw.control_port, config, "network.control_port", 5001)),
+        protocol=protocol,
         fps=float(cfg_resolve(raw.fps, config, "capture.fps", 30.0)),
         jpeg_quality=int(cfg_resolve(raw.jpeg_quality, config, "encode.jpeg_quality", 72)),
-        roi=cfg_resolve(raw.roi, config, "capture.roi", None),
+        roi=roi,
         execute=bool(raw.execute if raw.execute is not None else execute_from_config),
         max_dx=float(cfg_resolve(raw.max_dx, config, "executor.max_dx", 20.0)),
         max_dy=float(cfg_resolve(raw.max_dy, config, "executor.max_dy", 20.0)),
@@ -87,41 +125,54 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     )
 
 
-def main() -> None:
+def run(
+    cfg: RunConfig,
+    stop_event: Optional[threading.Event] = None,
+    log: LogFn = print,
+) -> None:
+    """The capture → send → control → execute loop. Returns when stop_event
+    is set, on KeyboardInterrupt, or on fatal error.
+
+    All status messages go through `log` so the GUI can tail them; the CLI
+    just passes `print`. `stop_event` is checked once per loop iteration.
+    """
     from .capture import Roi, WindowsCapture
 
-    args = build_effective_args(parse_args())
-    roi = Roi(*args.roi) if args.roi else None
-    capture = WindowsCapture(roi=roi, jpeg_quality=args.jpeg_quality)
-    transport_cls = TcpClient if args.protocol == "tcp" else UdpClient
-    transport = transport_cls(args.server, args.video_port, args.control_port)
+    if stop_event is None:
+        stop_event = threading.Event()
+
+    roi = Roi(*cfg.roi) if cfg.roi else None
+    capture = WindowsCapture(roi=roi, jpeg_quality=cfg.jpeg_quality)
+    transport_cls = TcpClient if cfg.protocol == "tcp" else UdpClient
+    transport = transport_cls(cfg.server, cfg.video_port, cfg.control_port)
     limits = ExecutorLimits(
-        max_dx=args.max_dx,
-        max_dy=args.max_dy,
-        max_rate_px_per_s=args.max_rate,
-        deadzone_px=args.deadzone_px,
+        max_dx=cfg.max_dx,
+        max_dy=cfg.max_dy,
+        max_rate_px_per_s=cfg.max_rate,
+        deadzone_px=cfg.deadzone_px,
     )
-    executor = WindowsSendInputExecutor(limits) if args.execute else DryRunExecutor()
+    executor = WindowsSendInputExecutor(limits) if cfg.execute else DryRunExecutor()
     metrics = MetricsRegistry(CLIENT_METRICS)
-    frame_period = 1.0 / max(args.fps, 1.0)
+    frame_period = 1.0 / max(cfg.fps, 1.0)
     last_applied_frame = -1
     output_active = False
-    next_metrics_log_s = time.perf_counter() + args.metrics_interval_s
+    next_metrics_log_s = time.perf_counter() + cfg.metrics_interval_s
 
     try:
-        hotkey_vk = parse_hotkey(args.hotkey)
+        hotkey_vk = parse_hotkey(cfg.hotkey)
     except ValueError as exc:
-        raise SystemExit(f"[hotkey] {exc}")
+        log(f"[hotkey] {exc}")
+        return
     hotkey_held_prev = False
 
     transport.start()
-    hotkey_desc = "always-on" if hotkey_vk is None else f"hold {args.hotkey} (vk=0x{hotkey_vk:02X})"
-    print(
-        f"windows client → {args.server}:{args.video_port} "
-        f"({args.protocol}, {'execute' if args.execute else 'dry-run'}, {hotkey_desc})"
+    hotkey_desc = "always-on" if hotkey_vk is None else f"hold {cfg.hotkey} (vk=0x{hotkey_vk:02X})"
+    log(
+        f"windows client → {cfg.server}:{cfg.video_port} "
+        f"({cfg.protocol}, {'execute' if cfg.execute else 'dry-run'}, {hotkey_desc})"
     )
     try:
-        while True:
+        while not stop_event.is_set():
             loop_start = time.perf_counter()
             packet = capture.capture()
             # head_x/head_y in the control reply live in the captured ROI's
@@ -136,7 +187,7 @@ def main() -> None:
             try:
                 transport.send_video(packet)
             except (ValueError, OSError) as exc:
-                print(f"drop frame {packet.frame_id}: {exc}")
+                log(f"drop frame {packet.frame_id}: {exc}")
             metrics.record_ns("capture_to_send", packet.timestamp_capture_ns, send_ns)
             metrics.record_ms("grab", capture.last_grab_ms)
             metrics.record_ms("encode", capture.last_encode_ms)
@@ -144,7 +195,7 @@ def main() -> None:
             hotkey_held = hotkey_vk is None or is_pressed(hotkey_vk)
             if hotkey_held != hotkey_held_prev:
                 if hotkey_vk is not None:
-                    print(f"[hotkey] {'engaged' if hotkey_held else 'released'}")
+                    log(f"[hotkey] {'engaged' if hotkey_held else 'released'}")
                 if not hotkey_held:
                     # Drop rate-limit history so the next engagement starts fresh.
                     executor.stop()
@@ -163,7 +214,7 @@ def main() -> None:
                     pass
                 else:
                     last_applied_frame = control.frame_id
-                    stop_reason = _why_stop(control, now, args.max_control_age_ms)
+                    stop_reason = _why_stop(control, now, cfg.max_control_age_ms)
                     if stop_reason is None and hotkey_held:
                         executor.apply(control)
                         applied = True
@@ -171,7 +222,7 @@ def main() -> None:
                 last_ts = transport.last_control_ts_ns
                 if last_ts != 0:
                     silence_ms = (now - last_ts) / 1_000_000.0
-                    if silence_ms > args.watchdog_ms:
+                    if silence_ms > cfg.watchdog_ms:
                         stop_reason = f"watchdog silence={silence_ms:.0f}ms"
 
             if applied:
@@ -179,19 +230,25 @@ def main() -> None:
             elif stop_reason is not None:
                 executor.stop()
                 if output_active:
-                    print(f"[stop] {stop_reason}")
+                    log(f"[stop] {stop_reason}")
                     output_active = False
 
-            if args.metrics_interval_s > 0 and time.perf_counter() >= next_metrics_log_s:
-                print(f"[client metrics] {metrics.format_line()}")
-                next_metrics_log_s = time.perf_counter() + args.metrics_interval_s
+            if cfg.metrics_interval_s > 0 and time.perf_counter() >= next_metrics_log_s:
+                log(f"[client metrics] {metrics.format_line()}")
+                next_metrics_log_s = time.perf_counter() + cfg.metrics_interval_s
 
             elapsed = time.perf_counter() - loop_start
             time.sleep(max(0.0, frame_period - elapsed))
     except KeyboardInterrupt:
-        print("stopping windows client")
+        log("stopping windows client")
     finally:
         transport.close()
+        log("[runner] transport closed")
+
+
+def main() -> None:
+    cfg = build_run_config(parse_args())
+    run(cfg)
 
 
 def _why_stop(control: ControlPacket, now_ns_value: int, max_age_ms: float) -> Optional[str]:

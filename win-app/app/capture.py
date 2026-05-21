@@ -17,18 +17,24 @@ class Roi:
 
 
 class WindowsCapture:
-    """ROI screen capture for Windows.
+    """ROI screen capture for Windows, four-tier fallback chain.
 
-    Primary path: DXGI Desktop Duplication through `dxcam`, capturing only the
-    ROI that will be encoded. This mirrors the macOS Quartz path: avoid a
-    full-screen grab when the downstream packet only needs a small region.
+    Tier 1 — DXGI Desktop Duplication via `bettercam` (preferred) or `dxcam`
+    (fallback to the original unmaintained package). Both share the same
+    `.create()` + `.grab(region=...)` API so a single code path handles either.
+    Fastest path: 3–8 ms per 512² grab on a real GPU. bettercam ships wheels
+    for Python 3.11+ while dxcam tops out at 3.10 — try bettercam first so
+    newer interpreters still get GPU acceleration.
 
-    Fallback: `PIL.ImageGrab.grab(bbox=...)`, used only when dxcam is not
-    available or fails. Capturing the bbox keeps the fallback much cheaper than
-    grabbing the whole desktop and cropping in Python.
+    Tier 2 — `mss` (pure Python ctypes → gdi32 BitBlt): no native wheels
+    needed, works on ARM64. ~5–10 ms per 512² grab; sufficient for 60 fps.
 
-    PIL and dxcam are imported lazily inside `capture()` so `import app.main`
-    succeeds without those packages installed (config-smoke tests, CI).
+    Tier 3 — `PIL.ImageGrab.grab(bbox=...)`: ~80–100 ms per grab inside a VM
+    because it shells out to a screen-capture helper. Used only when both
+    faster paths are unavailable.
+
+    All backends are imported lazily inside `capture()` so `import app.main`
+    succeeds without any of them installed (config-smoke tests, CI).
     """
 
     __slots__ = (
@@ -44,6 +50,10 @@ class WindowsCapture:
         "_display_h",
         "_last_dx_frame",
         "_last_dx_region",
+        "_dxgi_backend",
+        "_mss_initialized",
+        "_mss",
+        "_mss_ok",
     )
 
     def __init__(self, roi: Optional[Roi], jpeg_quality: int = 72) -> None:
@@ -59,6 +69,10 @@ class WindowsCapture:
         self._display_h = 0
         self._last_dx_frame: Any = None
         self._last_dx_region: Optional[tuple[int, int, int, int]] = None
+        self._dxgi_backend = ""
+        self._mss_initialized = False
+        self._mss: Any = None
+        self._mss_ok = False
 
     @property
     def scale(self) -> float:
@@ -68,36 +82,54 @@ class WindowsCapture:
         return 1.0
 
     def _init_dxcam(self) -> None:
+        """Try bettercam first (Python 3.11+ wheels, active fork), then fall
+        back to dxcam (Python ≤ 3.10 only). Both expose the same .create() +
+        .grab(region=...) surface, so the capture path doesn't care which
+        one we end up holding."""
         self._dxcam_initialized = True
         self._display_w, self._display_h = self._primary_display_size()
 
-        try:
-            import dxcam  # type: ignore
-        except Exception as exc:
-            print(f"[capture] dxcam unavailable ({exc}); falling back to PIL.ImageGrab")
+        backend = None
+        backend_name = ""
+        for candidate in ("bettercam", "dxcam"):
+            try:
+                backend = __import__(candidate)
+                backend_name = candidate
+                break
+            except Exception as exc:
+                print(f"[capture] {candidate} unavailable ({exc})")
+        if backend is None:
+            print("[capture] no DXGI backend installed; trying mss next")
             return
 
         try:
-            self._camera = dxcam.create(output_color="RGB")
+            self._camera = backend.create(output_color="RGB")
         except Exception as exc:
-            print(f"[capture] dxcam init failed ({exc}); falling back to PIL.ImageGrab")
+            print(f"[capture] {backend_name} init failed ({exc}); trying mss next")
             return
 
         if self._camera is None:
-            print("[capture] dxcam returned no camera; falling back to PIL.ImageGrab")
+            print(f"[capture] {backend_name} returned no camera; trying mss next")
             return
 
         self._dxcam_ok = True
+        self._dxgi_backend = backend_name
         if self._display_w > 0 and self._display_h > 0:
-            print(f"[capture] dxcam backend: display={self._display_w}x{self._display_h} px")
+            print(f"[capture] {backend_name} backend: display={self._display_w}x{self._display_h} px")
         else:
-            print("[capture] dxcam backend")
+            print(f"[capture] {backend_name} backend")
 
     def capture(self) -> VideoPacket:
         if not self._dxcam_initialized:
             self._init_dxcam()
         if self._dxcam_ok:
             packet = self._capture_dxcam()
+            if packet is not None:
+                return packet
+        if not self._mss_initialized:
+            self._init_mss()
+        if self._mss_ok:
+            packet = self._capture_mss()
             if packet is not None:
                 return packet
         return self._capture_pil()
@@ -113,7 +145,7 @@ class WindowsCapture:
         try:
             frame = self._camera.grab(region=region)
         except Exception as exc:
-            print(f"[capture] dxcam grab failed ({exc}); falling back to PIL.ImageGrab")
+            print(f"[capture] {self._dxgi_backend or 'dxgi'} grab failed ({exc}); trying mss next")
             self._dxcam_ok = False
             return None
 
@@ -130,6 +162,49 @@ class WindowsCapture:
             image = image.convert("RGB")
         t_grab = time.perf_counter()
 
+        return self._encode_packet(image, roi, capture_ns, t0, t_grab)
+
+    def _init_mss(self) -> None:
+        self._mss_initialized = True
+        if self._display_w <= 0 or self._display_h <= 0:
+            self._display_w, self._display_h = self._primary_display_size()
+        try:
+            import mss  # type: ignore
+        except Exception as exc:
+            print(f"[capture] mss unavailable ({exc}); falling back to PIL.ImageGrab")
+            return
+        try:
+            self._mss = mss.mss()
+        except Exception as exc:
+            print(f"[capture] mss init failed ({exc}); falling back to PIL.ImageGrab")
+            return
+        self._mss_ok = True
+        if self._display_w > 0 and self._display_h > 0:
+            print(f"[capture] mss backend: display={self._display_w}x{self._display_h} px")
+        else:
+            print("[capture] mss backend")
+
+    def _capture_mss(self) -> Optional[VideoPacket]:
+        from PIL import Image
+
+        capture_ns = now_ns()
+        t0 = time.perf_counter()
+        roi = self._resolve_roi()
+
+        try:
+            raw = self._mss.grab(
+                {"left": roi.x, "top": roi.y, "width": roi.w, "height": roi.h}
+            )
+        except Exception as exc:
+            print(f"[capture] mss grab failed ({exc}); falling back to PIL.ImageGrab")
+            self._mss_ok = False
+            return None
+
+        # mss exposes a BGRA buffer. Letting PIL's "raw"/"BGRX" decoder swap to
+        # RGB runs as a single C-level loop — noticeably cheaper than mss's
+        # Python-side `.rgb` conversion.
+        image = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        t_grab = time.perf_counter()
         return self._encode_packet(image, roi, capture_ns, t0, t_grab)
 
     def _capture_pil(self) -> VideoPacket:
