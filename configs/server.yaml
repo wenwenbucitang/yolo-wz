@@ -1,0 +1,52 @@
+# yolo-server config (zb1.txt §6 server.yaml).
+# Defaults match `python3 -m server.main` with no CLI args.
+# CLI > YAML > built-in defaults. Unimplemented placeholders log a warning.
+
+service:
+  protocol: tcp
+  host: 0.0.0.0
+  video_port: 6006
+  control_port: 6006             # ignored in TCP mode; controls return on same connection
+  max_frame_age_ms: 200.0
+  metrics_interval_s: 2.0
+
+model:
+  task: pose                              # 'pose' = YOLO26-pose head targeting
+  name: yolo26s-pose
+  model_path: ./model/yolo26s-pose.pt     # Ultralytics pose weights (PyTorch, present in repo)
+  engine_path: ./weights/yolo26s_pose_fp16.engine  # TensorRT — Stage 3, not yet honored
+  input_size: [640, 640]
+  precision: fp16
+  batch_size: 1
+  target_class: 0                         # COCO 'person'
+
+pose:
+  head_keypoints: [0, 1, 2, 3, 4]         # COCO: nose, l_eye, r_eye, l_ear, r_ear
+  preferred_keypoints: [0, 1, 2]          # nose + eyes (Stage-3 fallback ordering)
+  min_keypoint_conf: 0.35
+  min_head_conf: 0.35
+  lost_after_frames: 10
+
+tracker:
+  type: iou                  # 'iou' = in-repo IouTracker. 'bytetrack' = placeholder.
+  track_thresh: 0.5
+  match_thresh: 0.3          # alias of match_iou_thresh
+  track_buffer: 30
+
+kalman:
+  model: cv                  # cv = constant-velocity (only model implemented)
+  target_point: head         # drive Kalman off the head keypoint (Stage-2)
+  process_noise: 1.0
+  measurement_noise: 5.0
+  latency_compensation_ms: 30.0   # 0 disables predict-ahead
+
+pid:
+  target_point: head         # PID error = predicted_head - aim_center
+  kp_x: 0.2
+  kd_x: 0.05
+  ki_x: 0.0
+  kp_y: 0.2
+  kd_y: 0.05
+  ki_y: 0.0
+  max_step: 20.0             # symmetric clamp; sets output_limit_x/y = [-max, +max]
+  deadzone_px: 3.0

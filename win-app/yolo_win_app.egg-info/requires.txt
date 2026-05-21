@@ -1,0 +1,5 @@
+pillow>=10.0.0
+PyYAML>=6.0
+
+[:platform_system == "Windows"]
+dxcam>=0.0.5

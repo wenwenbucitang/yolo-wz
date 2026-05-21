@@ -1,0 +1,2 @@
+[console_scripts]
+yolo-mac-client = app.main:main

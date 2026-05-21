@@ -1,0 +1,36 @@
+# Mac client config (zb1.txt §6 client.yaml shape).
+# Defaults match `python3 -m app.main` with no CLI args.
+
+capture:
+  platform: mac
+  method: imagegrab          # active. 'screencapturekit' = placeholder.
+  fps: 60.0
+  roi: null                  # [x, y, w, h] or null = full screen
+  keep_latest_only: true
+
+encode:
+  codec: jpeg                # only jpeg is wired in this build
+  jpeg_quality: 50
+  # Placeholders below — not honored. Use Stage-4 VideoToolbox integration later.
+  low_latency: true
+  b_frames: 0
+  bitrate: 8000000
+  gop: 30
+
+network:
+  protocol: tcp              # tcp works through AutoDL custom service mappings
+  server_ip: connect.bjb2.seetacloud.com
+  video_port: 6006           # override with the public mapped port from AutoDL
+  control_port: 6006         # ignored in TCP mode; controls return on same connection
+
+executor:
+  type: dry_run              # dry_run | quartz. 'hid' = placeholder.
+  max_dx: 20.0
+  max_dy: 20.0
+  max_rate_px_per_s: 4000.0
+  deadzone_px: 1.0
+  watchdog_ms: 100.0
+  max_control_age_ms: 120.0
+
+metrics:
+  interval_s: 2.0

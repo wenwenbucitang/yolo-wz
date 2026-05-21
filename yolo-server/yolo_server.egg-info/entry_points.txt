@@ -1,0 +1,2 @@
+[console_scripts]
+yolo-server = server.main:main

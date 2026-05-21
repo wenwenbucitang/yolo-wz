@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import argparse
+from typing import Sequence
+
+from .common import MetricsRegistry, cfg_get, cfg_resolve, load_yaml_config
+from .controller import PidConfig, PidController
+from .detector import build_detector
+from .estimator import KalmanConfig, KalmanEstimator2D
+from .pipeline import METRIC_NAMES, InferencePipeline, PipelineConfig
+from .pose.head_selector import COCO_HEAD_KEYPOINTS
+from .pose.keypoint_filter import KeypointFilter, KeypointFilterConfig
+from .service import Service, ServiceConfig
+from .tracker import IouTracker, TrackerConfig
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="YOLO control server")
+    parser.add_argument("--config", help="YAML config path; CLI values override it")
+    parser.add_argument("--protocol", choices=("udp", "tcp"))
+    parser.add_argument("--host")
+    parser.add_argument("--video-port", type=int)
+    parser.add_argument("--control-port", type=int)
+    parser.add_argument("--model-path", help="Ultralytics YOLO26-pose weight path (default: yolo26s-pose.pt)")
+    parser.add_argument("--target-class", type=int, help="optional YOLO26 class id to track")
+    parser.add_argument("--kp", type=float)
+    parser.add_argument("--kd", type=float)
+    parser.add_argument("--ki", type=float)
+    parser.add_argument("--max-step", type=float)
+    parser.add_argument("--deadzone", type=float)
+    parser.add_argument("--track-thresh", type=float)
+    parser.add_argument("--match-iou", type=float)
+    parser.add_argument("--track-buffer", type=int)
+    parser.add_argument("--kalman-process-noise", type=float)
+    parser.add_argument("--kalman-measurement-noise", type=float)
+    parser.add_argument("--latency-comp-ms", type=float)
+    parser.add_argument("--max-frame-age-ms", type=float)
+    parser.add_argument("--metrics-interval-s", type=float)
+    parser.add_argument("--min-keypoint-conf", type=float)
+    parser.add_argument("--min-head-conf", type=float)
+    parser.add_argument("--lost-after-frames", type=int)
+    return parser.parse_args(argv)
+
+
+def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
+    config = load_yaml_config(raw.config)
+    tracker_type = cfg_get(config, "tracker.type", "iou")
+    if tracker_type not in (None, "iou"):
+        print(f"[config] tracker.type={tracker_type!r} is not implemented; using in-repo IouTracker")
+    model_task = cfg_get(config, "model.task")
+    if model_task not in (None, "pose"):
+        print(f"[config] model.task={model_task!r} not implemented; pose pipeline is the only Stage-2 mode")
+    if cfg_get(config, "model.engine_path") is not None:
+        print("[config] TensorRT engine_path is a Stage-3 placeholder; using model_path/NullDetector")
+    kalman_target = cfg_get(config, "kalman.target_point", "head")
+    if kalman_target not in (None, "head"):
+        print(f"[config] kalman.target_point={kalman_target!r} not implemented; using head")
+    pid_target = cfg_get(config, "pid.target_point", "head")
+    if pid_target not in (None, "head"):
+        print(f"[config] pid.target_point={pid_target!r} not implemented; using head")
+
+    kp = cfg_resolve(raw.kp, config, "pid.kp_x", 0.2)
+    kd = cfg_resolve(raw.kd, config, "pid.kd_x", 0.05)
+    ki = cfg_resolve(raw.ki, config, "pid.ki_x", 0.0)
+    protocol = cfg_resolve(raw.protocol, config, "service.protocol", "udp")
+    if protocol not in ("udp", "tcp"):
+        print(f"[config] service.protocol={protocol!r} is not implemented; using UDP")
+        protocol = "udp"
+    return argparse.Namespace(
+        config=raw.config,
+        protocol=protocol,
+        host=cfg_resolve(raw.host, config, "service.host", "0.0.0.0"),
+        video_port=int(cfg_resolve(raw.video_port, config, "service.video_port", 5000)),
+        control_port=int(cfg_resolve(raw.control_port, config, "service.control_port", 5001)),
+        model_path=cfg_resolve(raw.model_path, config, "model.model_path", None),
+        target_class=cfg_resolve(raw.target_class, config, "model.target_class", None),
+        head_keypoints=tuple(cfg_get(config, "pose.head_keypoints", list(COCO_HEAD_KEYPOINTS))),
+        min_keypoint_conf=float(
+            cfg_resolve(raw.min_keypoint_conf, config, "pose.min_keypoint_conf", 0.35)
+        ),
+        min_head_conf=float(
+            cfg_resolve(raw.min_head_conf, config, "pose.min_head_conf", 0.35)
+        ),
+        lost_after_frames=int(
+            cfg_resolve(raw.lost_after_frames, config, "pose.lost_after_frames", 10)
+        ),
+        kp_x=float(kp),
+        kd_x=float(kd),
+        ki_x=float(ki),
+        kp_y=float(cfg_get(config, "pid.kp_y", kp) if raw.kp is None else raw.kp),
+        kd_y=float(cfg_get(config, "pid.kd_y", kd) if raw.kd is None else raw.kd),
+        ki_y=float(cfg_get(config, "pid.ki_y", ki) if raw.ki is None else raw.ki),
+        max_step=float(cfg_resolve(raw.max_step, config, "pid.max_step", 20.0)),
+        deadzone=float(cfg_resolve(raw.deadzone, config, "pid.deadzone_px", 3.0)),
+        track_thresh=float(cfg_resolve(raw.track_thresh, config, "tracker.track_thresh", 0.5)),
+        match_iou=float(cfg_resolve(raw.match_iou, config, "tracker.match_thresh", 0.3)),
+        track_buffer=int(cfg_resolve(raw.track_buffer, config, "tracker.track_buffer", 30)),
+        kalman_process_noise=float(
+            cfg_resolve(raw.kalman_process_noise, config, "kalman.process_noise", 1.0)
+        ),
+        kalman_measurement_noise=float(
+            cfg_resolve(raw.kalman_measurement_noise, config, "kalman.measurement_noise", 5.0)
+        ),
+        latency_comp_ms=float(
+            cfg_resolve(raw.latency_comp_ms, config, "kalman.latency_compensation_ms", 30.0)
+        ),
+        max_frame_age_ms=float(
+            cfg_resolve(raw.max_frame_age_ms, config, "service.max_frame_age_ms", 200.0)
+        ),
+        metrics_interval_s=float(
+            cfg_resolve(raw.metrics_interval_s, config, "service.metrics_interval_s", 2.0)
+        ),
+    )
+
+
+def main() -> None:
+    args = build_effective_args(parse_args())
+
+    detector = build_detector(
+        args.model_path,
+        args.target_class,
+        min_keypoint_conf=args.min_keypoint_conf,
+        head_indices=tuple(int(i) for i in args.head_keypoints),
+    )
+    tracker = IouTracker(
+        TrackerConfig(
+            track_thresh=args.track_thresh,
+            match_iou_thresh=args.match_iou,
+            track_buffer=args.track_buffer,
+        )
+    )
+    estimator = KalmanEstimator2D(
+        KalmanConfig(
+            process_noise=args.kalman_process_noise,
+            measurement_noise=args.kalman_measurement_noise,
+        )
+    )
+    controller = PidController(
+        PidConfig(
+            kp_x=args.kp_x,
+            kp_y=args.kp_y,
+            kd_x=args.kd_x,
+            kd_y=args.kd_y,
+            ki_x=args.ki_x,
+            ki_y=args.ki_y,
+            output_limit_x=(-args.max_step, args.max_step),
+            output_limit_y=(-args.max_step, args.max_step),
+            deadzone_px=args.deadzone,
+        )
+    )
+    metrics = MetricsRegistry(METRIC_NAMES)
+    pipeline = InferencePipeline(
+        detector=detector,
+        tracker=tracker,
+        estimator=estimator,
+        controller=controller,
+        metrics=metrics,
+        config=PipelineConfig(
+            latency_compensation_ms=args.latency_comp_ms,
+            min_head_conf=args.min_head_conf,
+            lost_after_frames=args.lost_after_frames,
+        ),
+        keypoint_filter=KeypointFilter(
+            KeypointFilterConfig(min_head_conf=args.min_head_conf)
+        ),
+    )
+    service = Service(
+        pipeline,
+        ServiceConfig(
+            host=args.host,
+            video_port=args.video_port,
+            control_port=args.control_port,
+            protocol=args.protocol,
+            max_frame_age_ms=args.max_frame_age_ms,
+            metrics_log_interval_s=args.metrics_interval_s,
+        ),
+    )
+    service.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

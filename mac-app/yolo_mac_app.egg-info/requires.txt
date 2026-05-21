@@ -1,0 +1,5 @@
+pillow>=10.0.0
+PyYAML>=6.0
+
+[:platform_system == "Darwin"]
+pyobjc-framework-Quartz>=10.0

@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import importlib
+import sys
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main() -> int:
+    server = _import_with_path(ROOT / "yolo-server", "server.main", "server")
+    server_args = server.build_effective_args(
+        server.parse_args(
+            [
+                "--config",
+                str(ROOT / "configs/server.yaml"),
+                "--video-port",
+                "26000",
+                "--metrics-interval-s",
+                "0",
+            ]
+        )
+    )
+    _assert(server_args.video_port == 26000, "server CLI video-port should override YAML")
+    _assert(server_args.protocol == "tcp", "server YAML/default protocol should load")
+    _assert(server_args.control_port == 6006, "server YAML/default control_port should load")
+    _assert(server_args.metrics_interval_s == 0, "server CLI metrics interval should override YAML")
+
+    # Pose weight must exist locally — purely a path-existence check, no
+    # ultralytics import, no download, no inference.
+    model_path_raw = server_args.model_path
+    _assert(model_path_raw is not None, "server.yaml must define model.model_path")
+    model_path = Path(model_path_raw)
+    if not model_path.is_absolute():
+        model_path = (ROOT / model_path).resolve()
+    _assert(
+        model_path.name == "yolo26s-pose.pt",
+        f"model_path filename must be yolo26s-pose.pt, got {model_path.name!r}",
+    )
+    _assert(
+        model_path.is_file(),
+        f"pose weight not found at {model_path}",
+    )
+
+    win = _import_with_path(ROOT / "win-app", "app.main", "app")
+    _assert("PIL" not in sys.modules, "win app.main import should not import PIL")
+    win_args = win.build_effective_args(
+        win.parse_args(
+            [
+                "--config",
+                str(ROOT / "configs/client_windows.yaml"),
+                "--fps",
+                "77",
+                "--video-port",
+                "26010",
+            ]
+        )
+    )
+    _assert(win_args.fps == 77, "windows CLI fps should override YAML")
+    _assert(win_args.video_port == 26010, "windows CLI video-port should override YAML")
+    _assert(win_args.control_port == 5001, "windows YAML/default control_port should load")
+    _assert(win_args.execute is False, "windows default config must stay dry-run")
+
+    mac = _import_with_path(ROOT / "mac-app", "app.main", "app")
+    _assert("PIL" not in sys.modules, "mac app.main import should not import PIL")
+    mac_args = mac.build_effective_args(
+        mac.parse_args(
+            [
+                "--config",
+                str(ROOT / "configs/client_mac.yaml"),
+                "--fps",
+                "88",
+                "--control-port",
+                "26011",
+            ]
+        )
+    )
+    _assert(mac_args.fps == 88, "mac CLI fps should override YAML")
+    _assert(mac_args.protocol == "tcp", "mac YAML/default protocol should load")
+    _assert(mac_args.video_port == 6006, "mac YAML/default video_port should load")
+    _assert(mac_args.control_port == 26011, "mac CLI control-port should override YAML")
+    _assert(mac_args.execute is False, "mac default config must stay dry-run")
+
+    print("config smoke ok")
+    return 0
+
+
+def _import_with_path(path: Path, module_name: str, clear_prefix: str):
+    _clear_modules(clear_prefix)
+    sys.path.insert(0, str(path))
+    try:
+        return importlib.import_module(module_name)
+    finally:
+        sys.path.remove(str(path))
+
+
+def _clear_modules(prefix: str) -> None:
+    for name in list(sys.modules):
+        if name == prefix or name.startswith(prefix + "."):
+            sys.modules.pop(name, None)
+
+
+def _assert(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

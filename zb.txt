@@ -1,0 +1,285 @@
+
+DXGI截图
+→ YOLOv8n检测
+→ ByteTrack跟踪
+→ Kalman预测/平滑
+→ PID控制移动量
+→ 多线程并行
+→ TensorRT加速推理
+→ 输出到鼠标/设备
+
+Windows/Mac
+    ↓
+DXGI / ScreenCaptureKit
+    ↓
+NVENC / VideoToolbox
+    ↓
+UDP / QUIC / WebRTC
+    ↓
+NVIDIA Server
+    ↓
+YOLO26n/s TensorRT
+    ↓
+ByteTrack
+    ↓
+Kalman
+    ↓
+PID
+    ↓
+返回 dx/dy
+    ↓
+客户端 SendInput / Quartz / HID
+
+
+客户端（Windows/Mac）
+截图
+编码
+传输
+接收控制量
+执行鼠标/HID
+
+
+服务器（NVIDIA）
+YOLO26
+ByteTrack
+Kalman
+PID
+
+
+
+# 实时视觉控制系统（分布式架构）
+
+# 整体架构
+
+## 客户端（Windows / Mac）
+
+负责：
+
+- 截图
+- 编码
+- 传输
+- 接收控制量
+- 执行鼠标/HID
+
+## 服务器（NVIDIA GPU）
+
+负责：
+
+- YOLO26
+- ByteTrack
+- Kalman
+- PID
+
+# 完整链路
+
+客户端截图
+→ 视频编码
+→ 网络传输
+→ NVIDIA服务器推理
+→ YOLO26检测
+→ ByteTrack跟踪
+→ Kalman预测/平滑
+→ PID计算控制量
+→ 返回 dx/dy
+→ 客户端执行鼠标/HID
+
+# 客户端技术栈
+
+## 1. 截图模块（核心）
+
+### Windows
+
+推荐：
+DXGI Desktop Duplication
+
+推荐 Python 库：
+dxcam
+
+### Mac
+
+推荐：
+ScreenCaptureKit
+
+## 2. 视频编码层（重要）
+
+不要直接传 raw frame。
+
+### Windows
+
+推荐：
+NVENC
+
+### Mac
+
+推荐：
+VideoToolbox
+
+## 3. 网络层（非常重要）
+
+推荐：
+
+- UDP
+- QUIC
+
+更高级方案：
+
+- WebRTC
+
+推荐库：
+
+- aiortc
+
+## 4. 客户端执行层
+
+### Windows
+
+推荐：
+
+- SendInput
+
+### Mac
+
+推荐：
+
+- Quartz Event Services
+
+# 服务器推理层（核心）
+
+## 1. YOLO26
+
+推荐模型：
+
+首选：
+
+- yolo26n.pt
+
+GPU较强推荐：
+
+- yolo26s.pt
+
+## 2. 推理框架（关键）
+
+必须：
+
+- TensorRT
+
+# 模型导出流程
+
+PyTorch (.pt)
+→ ONNX
+→ TensorRT Engine (.engine)
+
+# TensorRT作用
+
+- CUDA优化
+- FP16优化
+- Tensor Core优化
+- Kernel融合
+- 极限低延迟推理
+
+## 3. Tracker层
+
+推荐：
+
+- ByteTrack
+
+作用：
+
+- 目标ID稳定
+- 减少跳目标
+- 减少抖动
+- 短暂遮挡恢复
+
+## 4. Kalman层
+
+推荐：
+
+- FilterPy
+
+作用：
+
+- 预测目标下一帧位置
+- 平滑检测噪声
+- 补偿系统延迟
+
+## 5. PID控制层
+
+推荐：
+
+- simple-pid
+
+作用：
+
+- 误差 → 平滑控制量
+- 避免震荡
+- 避免超调
+
+# 多线程架构（重点）
+
+不要：
+
+while True:
+    capture
+    infer
+    control
+
+推荐：
+
+- Capture Thread
+- Encode Thread
+- Network Thread
+- Infer Thread
+- Track Thread
+- Control Thread
+- Execute Thread
+
+推荐：
+
+- asyncio
+- multiprocessing
+- RingBuffer
+- Queue Pipeline
+
+# 当前推荐最终架构（2026）
+
+Windows/Mac
+    ↓
+DXGI / ScreenCaptureKit
+    ↓
+NVENC / VideoToolbox
+    ↓
+UDP / QUIC / WebRTC
+    ↓
+NVIDIA Server
+    ↓
+YOLO26n/s TensorRT
+    ↓
+ByteTrack
+    ↓
+Kalman
+    ↓
+PID
+    ↓
+返回 dx/dy
+    ↓
+客户端 SendInput / Quartz / HID
+
+# 当前最重要的优化目标
+
+不是：
+
+- mAP最高
+
+而是：
+
+- 端到端低延迟
+
+真正关键：
+
+- 截图延迟
+- 编码延迟
+- 网络RTT
+- 推理时间
+- 控制回路稳定性
+- P99时延
+

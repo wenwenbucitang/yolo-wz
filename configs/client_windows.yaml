@@ -1,0 +1,40 @@
+# Windows client config (zb1.txt §6 client.yaml shape).
+# Defaults match `python3 -m app.main` with no CLI args.
+
+capture:
+  platform: windows
+  method: dxgi               # active via dxcam; falls back to Pillow ImageGrab bbox.
+  fps: 30.0
+  roi: null                  # [x, y, w, h] or null = centered 512x512 ROI
+  keep_latest_only: true     # informational
+
+encode:
+  codec: jpeg                # only jpeg is wired in this build
+  jpeg_quality: 72
+  # Placeholders below — not honored. Use Stage-4 NVENC integration later.
+  low_latency: true
+  b_frames: 0
+  bitrate: 8000000
+  gop: 30
+
+network:
+  protocol: tcp              # tcp works through AutoDL custom service mappings
+  server_ip: connect.bjb2.seetacloud.com
+  video_port: 6006           # override with the public mapped port from AutoDL
+  control_port: 6006         # ignored in TCP mode; controls return on same connection
+
+executor:
+  type: dry_run              # dry_run | sendinput. 'hid' = placeholder.
+  max_dx: 20.0
+  max_dy: 20.0
+  max_rate_px_per_s: 4000.0
+  deadzone_px: 1.0
+  watchdog_ms: 100.0
+  max_control_age_ms: 120.0
+  hotkey: right_mouse        # hold to engage aim. Names: right_mouse/rmb,
+                             # left_mouse/lmb, mouse4/mouse5, shift, ctrl,
+                             # alt, capslock, f1..f24, a..z, 0..9. Numeric
+                             # VK code (e.g. 0x02) also works. 'none' = always-on.
+
+metrics:
+  interval_s: 2.0

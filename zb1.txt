@@ -1,0 +1,807 @@
+# 实时视觉识别 + 低延迟控制系统方案（提取版）
+
+
+
+============================================================
+一、整体架构
+============================================================
+
+客户端（Windows / Mac）负责：
+
+1. 截图
+2. 编码
+3. 传输
+4. 接收控制量
+5. 执行鼠标 / HID / 本地输入设备控制
+
+
+服务器（NVIDIA）负责：
+
+1. YOLO26 目标检测
+2. TensorRT 推理加速
+3. ByteTrack 目标跟踪
+4. Kalman 预测 / 平滑
+5. PID 计算控制量
+6. 返回 dx / dy
+
+
+完整链路：
+
+Windows / Mac 客户端
+    ↓
+DXGI / ScreenCaptureKit 截图
+    ↓
+NVENC / VideoToolbox 编码
+    ↓
+UDP / QUIC / WebRTC 传输
+    ↓
+NVIDIA Server
+    ↓
+视频解码
+    ↓
+YOLO26n/s TensorRT
+    ↓
+ByteTrack
+    ↓
+Kalman
+    ↓
+PID
+    ↓
+返回 dx / dy
+    ↓
+客户端 SendInput / Quartz / HID 执行
+
+
+============================================================
+二、客户端技术栈
+============================================================
+
+------------------------------------------------------------
+1. 截图模块
+------------------------------------------------------------
+
+Windows 推荐：
+- DXGI Desktop Duplication
+- Python 快速验证库：dxcam
+
+Mac 推荐：
+- ScreenCaptureKit
+
+截图要求：
+- 固定帧率
+- 每帧带 frame_id
+- 每帧带 timestamp
+- 只保留最新帧
+- 过期帧直接丢弃
+- 队列深度建议为 1
+- 能裁剪 ROI 就裁剪 ROI
+
+
+------------------------------------------------------------
+2. 编码模块
+------------------------------------------------------------
+
+目的：
+- 降低上传带宽
+- 避免传 raw frame
+- 为远端推理提供低延迟视频流
+
+Windows 推荐：
+- NVENC
+
+Mac 推荐：
+- VideoToolbox
+
+编码要求：
+- 低延迟模式
+- 关闭 B 帧
+- CBR 恒定码率
+- 小缓冲
+- GOP 不要太长
+- 小目标场景不要过度压缩
+- ROI 裁剪优先于盲目提高码率
+
+
+------------------------------------------------------------
+3. 传输模块
+------------------------------------------------------------
+
+推荐方案：
+
+局域网 / 自控网络：
+- UDP
+- QUIC
+
+公网 / NAT 环境：
+- WebRTC
+
+第一版建议：
+- 先用 UDP 跑通
+- 后续再根据需求切 QUIC 或 WebRTC
+
+传输要求：
+- 视频帧可丢不可等
+- 永远处理最新帧
+- 过期帧直接丢弃
+- 控制量回传走独立小包
+- 每个数据包带 frame_id 和 timestamp
+- 持续统计 RTT、P95、P99
+
+
+------------------------------------------------------------
+4. 控制量接收模块
+------------------------------------------------------------
+
+服务器返回控制量：
+
+ControlPacket:
+- frame_id
+- timestamp
+- valid
+- target_id
+- dx
+- dy
+- confidence
+- mode
+
+mode 示例：
+- track：正常跟踪
+- lost：目标丢失
+- stop：停止输出
+
+客户端收到后：
+- 判断 frame_id 是否过期
+- 判断 valid
+- 判断 mode
+- 做限幅
+- 执行 dx / dy
+- 如果超时未收到控制量，自动停止
+
+
+------------------------------------------------------------
+5. 执行模块
+------------------------------------------------------------
+
+Windows 推荐：
+- SendInput
+- HID 设备
+
+Mac 推荐：
+- Quartz Event Services
+- HID 设备
+
+执行要求：
+- 控制量限幅
+- 速率限制
+- watchdog 超时保护
+- 目标丢失停止
+- 网络断开停止
+- 所有控制量记录日志
+
+
+============================================================
+三、服务器技术栈
+============================================================
+
+------------------------------------------------------------
+1. 接收与解码
+------------------------------------------------------------
+
+服务器接收客户端视频流。
+
+推荐：
+- UDP / QUIC / WebRTC 接收
+- NVDEC 硬件解码
+- 第一版可先用 PyAV / FFmpeg 跑通
+
+要求：
+- 只处理最新帧
+- 旧帧直接丢弃
+- 解码后带 frame_id 和 timestamp
+- 记录 server_recv_time 和 decode_end_time
+
+
+------------------------------------------------------------
+2. YOLO26 检测
+------------------------------------------------------------
+
+推荐模型：
+
+首选：
+- yolo26n.pt
+
+GPU 较强：
+- yolo26s.pt
+
+建议：
+- 第一版先用 yolo26n
+- 延迟富余再测 yolo26s
+- 只保留需要检测的类别
+- 固定输入分辨率
+- batch_size = 1
+- 优先 FP16
+
+
+------------------------------------------------------------
+3. TensorRT 推理
+------------------------------------------------------------
+
+模型导出流程：
+
+PyTorch .pt
+    ↓
+ONNX
+    ↓
+TensorRT Engine .engine
+
+TensorRT 作用：
+- CUDA 优化
+- FP16 优化
+- Tensor Core 加速
+- Kernel 融合
+- 降低推理延迟
+- 提高帧时间稳定性
+
+部署建议：
+- 开发阶段先用 PyTorch
+- 部署阶段换 TensorRT
+- 使用 trtexec 测纯推理延迟
+- 预热几十帧再开始统计
+- 固定输入 shape
+- 后处理尽量 GPU 化
+- 避免 CPU NMS 成为隐藏瓶颈
+
+
+------------------------------------------------------------
+4. ByteTrack 跟踪
+------------------------------------------------------------
+
+作用：
+- 保持目标 ID 稳定
+- 减少跳目标
+- 减少检测框抖动
+- 短暂丢失后恢复
+
+输入：
+- YOLO 检测框
+- 置信度
+- 类别
+
+输出：
+- track_id
+- bbox
+- center_x
+- center_y
+- confidence
+- lost_count
+
+调参：
+- track_thresh
+- match_thresh
+- track_buffer
+
+策略：
+- 主目标优先
+- 短暂丢失时不立刻切换
+- 丢失超过阈值后返回 lost / stop
+
+
+------------------------------------------------------------
+5. Kalman 预测 / 平滑
+------------------------------------------------------------
+
+作用：
+- 平滑检测噪声
+- 估计目标真实位置
+- 根据延迟预测目标未来位置
+
+注意：
+- Kalman 不输出控制量
+- Kalman 只做状态估计和预测
+- PID 才负责控制量计算
+
+输入：
+- ByteTrack 输出的目标中心点
+- frame timestamp
+- 估算系统延迟
+
+输出：
+- predicted_x
+- predicted_y
+- predicted_vx
+- predicted_vy
+
+关键点：
+- 不是追“当前检测位置”
+- 而是追“控制量生效时目标可能的位置”
+- prediction_dt 应结合端到端延迟估计
+
+
+------------------------------------------------------------
+6. PID 控制
+------------------------------------------------------------
+
+作用：
+- 把预测目标位置和当前中心位置的误差转换为 dx / dy
+
+误差：
+
+error_x = predicted_x - center_x
+error_y = predicted_y - center_y
+
+输出：
+
+dx
+dy
+
+整定建议：
+1. 先只用 P
+2. 再加 D 抑制震荡
+3. 最后谨慎加 I
+4. I 项必须防止积分饱和
+
+控制保护：
+- dx / dy 限幅
+- 速率限幅
+- 死区处理
+- 小误差停止微调
+- 目标丢失停止
+- 网络超时停止
+
+
+============================================================
+四、多线程 / 流水线设计
+============================================================
+
+不要使用单线程串行：
+
+while True:
+    capture()
+    encode()
+    send()
+    infer()
+    track()
+    control()
+    execute()
+
+推荐客户端流水线：
+
+Capture Thread / Process
+    ↓
+Encode Thread / Process
+    ↓
+Network Send Async Task
+    ↓
+Control Receive Async Task
+    ↓
+Execute Thread / Process
+
+推荐服务器流水线：
+
+Network Receive Async Task
+    ↓
+Decode Thread / Process
+    ↓
+Inference Thread / Process
+    ↓
+Track + Kalman + PID Thread / Process
+    ↓
+Control Send Async Task
+
+原则：
+- 队列深度为 1 或很小
+- 最新帧优先
+- 过期帧丢弃
+- 每帧全链路打时间戳
+- IO 用 asyncio
+- 重计算用 multiprocessing
+- 后期性能模块可用 C++ / Rust 重写
+
+
+============================================================
+五、协议设计
+============================================================
+
+------------------------------------------------------------
+1. 视频帧包 VideoPacket
+------------------------------------------------------------
+
+字段：
+- frame_id: int64
+- timestamp_capture_ns: int64
+- timestamp_encode_ns: int64
+- width: int
+- height: int
+- roi_x: int
+- roi_y: int
+- roi_w: int
+- roi_h: int
+- codec: h264 / h265 / jpeg
+- payload: bytes
+
+
+------------------------------------------------------------
+2. 控制量包 ControlPacket
+------------------------------------------------------------
+
+字段：
+- frame_id: int64
+- timestamp_server_send_ns: int64
+- valid: bool
+- target_id: int
+- dx: float
+- dy: float
+- confidence: float
+- mode: track / lost / stop
+- latency_estimate_ms: float
+
+
+客户端处理规则：
+- 如果 frame_id 过旧，丢弃
+- 如果 valid=false，停止
+- 如果 mode=lost，进入丢失策略
+- 如果 mode=stop，立即停止
+- dx / dy 必须限幅后再执行
+
+
+============================================================
+六、配置文件建议
+============================================================
+
+client.yaml 示例：
+
+capture:
+  platform: windows
+  method: dxgi
+  fps: 120
+  roi: [0, 0, 1280, 720]
+  keep_latest_only: true
+
+encode:
+  codec: h264
+  low_latency: true
+  b_frames: 0
+  bitrate: 8000000
+  gop: 30
+
+network:
+  protocol: udp
+  server_ip: 192.168.1.100
+  video_port: 5000
+  control_port: 5001
+
+executor:
+  type: hid
+  max_dx: 20
+  max_dy: 20
+  watchdog_timeout_ms: 100
+
+
+server.yaml 示例：
+
+model:
+  name: yolo26n
+  engine_path: ./weights/yolo26n_fp16.engine
+  input_size: [640, 640]
+  precision: fp16
+  batch_size: 1
+
+tracker:
+  type: bytetrack
+  track_thresh: 0.5
+  match_thresh: 0.8
+  track_buffer: 30
+
+kalman:
+  model: cv
+  process_noise: 1.0
+  measurement_noise: 5.0
+  latency_compensation: true
+
+pid:
+  kp_x: 0.2
+  kd_x: 0.05
+  ki_x: 0.0
+  kp_y: 0.2
+  kd_y: 0.05
+  ki_y: 0.0
+  output_limit_x: [-20, 20]
+  output_limit_y: [-20, 20]
+  deadzone_px: 3
+
+
+============================================================
+七、项目目录结构
+============================================================
+
+project/
+├── client/
+│   ├── capture/
+│   │   ├── windows_dxgi.py
+│   │   ├── mac_screencapturekit.py
+│   │   └── roi.py
+│   ├── encoder/
+│   │   ├── nvenc.py
+│   │   ├── videotoolbox.py
+│   │   └── ffmpeg_low_latency.py
+│   ├── transport/
+│   │   ├── udp_client.py
+│   │   ├── quic_client.py
+│   │   └── webrtc_client.py
+│   ├── executor/
+│   │   ├── windows_sendinput.py
+│   │   ├── mac_quartz.py
+│   │   └── hid_executor.py
+│   └── main_client.py
+│
+├── server/
+│   ├── receiver/
+│   │   └── udp_receiver.py
+│   ├── decoder/
+│   │   └── decoder.py
+│   ├── detector/
+│   │   ├── yolo26_pytorch.py
+│   │   ├── yolo26_trt.py
+│   │   └── export_engine.py
+│   ├── tracker/
+│   │   └── bytetrack_wrapper.py
+│   ├── estimator/
+│   │   └── kalman_estimator.py
+│   ├── controller/
+│   │   └── pid_controller.py
+│   ├── sender/
+│   │   └── control_sender.py
+│   └── main_server.py
+│
+├── common/
+│   ├── protocol.py
+│   ├── timestamp.py
+│   ├── ringbuffer.py
+│   ├── config.py
+│   └── metrics.py
+│
+├── configs/
+│   ├── client_windows.yaml
+│   ├── client_mac.yaml
+│   └── server.yaml
+│
+├── tools/
+│   ├── export_yolo26_trt.py
+│   ├── benchmark_latency.py
+│   ├── benchmark_infer.py
+│   └── tune_pid.py
+│
+└── docs/
+    ├── architecture.md
+    ├── latency_report.md
+    └── deployment.md
+
+
+============================================================
+八、落地开发顺序
+============================================================
+
+------------------------------------------------------------
+阶段 1：最小闭环 MVP
+------------------------------------------------------------
+
+目标：
+- 跑通完整链路
+
+实现：
+- Windows 先用 dxcam 截图
+- UDP 发送图像
+- 服务器 PyTorch YOLO26n 检测
+- 不加 ByteTrack
+- 不加 TensorRT
+- 服务器返回简单 dx / dy
+- 客户端打印或执行 dx / dy
+
+验收：
+- 客户端能截图
+- 服务器能收到图像
+- YOLO 能检测
+- 服务器能返回 dx / dy
+- 客户端能收到控制量
+- 每帧有 frame_id 和 timestamp
+
+
+------------------------------------------------------------
+阶段 2：加入 ByteTrack + Kalman + PID
+------------------------------------------------------------
+
+目标：
+- 控制稳定
+- 目标连续
+
+实现：
+- 加 ByteTrack
+- 加 Kalman
+- 加 PID
+- 加目标丢失策略
+- 加限幅、死区、watchdog
+
+验收：
+- 目标 ID 稳定
+- dx / dy 不剧烈抖动
+- 目标短暂丢失不立即乱跳
+- 长时间丢失能停止
+
+
+------------------------------------------------------------
+阶段 3：TensorRT 加速
+------------------------------------------------------------
+
+目标：
+- 降低服务器推理延迟
+
+实现：
+- yolo26n.pt 导出 ONNX
+- ONNX 转 TensorRT engine
+- FP16 推理
+- 替换 PyTorch 推理模块
+- 用 trtexec 测纯推理延迟
+
+验收：
+- TensorRT 输出与 PyTorch 接近
+- 推理延迟下降
+- P99 推理延迟稳定
+
+
+------------------------------------------------------------
+阶段 4：编码和网络优化
+------------------------------------------------------------
+
+目标：
+- 降低采集到服务器的延迟
+
+实现：
+- Windows 使用 NVENC
+- Mac 使用 VideoToolbox
+- 关闭 B 帧
+- 开启低延迟模式
+- 加 ROI 裁剪
+- UDP / QUIC / WebRTC 对比
+
+验收：
+- 编码延迟可测
+- 网络 RTT 可测
+- 解码延迟可测
+- 端到端延迟下降
+
+
+------------------------------------------------------------
+阶段 5：工程化部署
+------------------------------------------------------------
+
+目标：
+- 长时间稳定运行
+
+实现：
+- 配置文件化
+- 日志系统
+- 延迟指标统计
+- 自动重连
+- watchdog
+- 异常恢复
+- Docker 部署服务器
+
+验收：
+- 连续运行 2 小时无崩溃
+- 网络短断后能恢复
+- 目标丢失能停止
+- 所有关键延迟可查看
+
+
+============================================================
+九、必须测量的指标
+============================================================
+
+每帧记录：
+
+- frame_id
+- timestamp_capture
+- timestamp_encode_start
+- timestamp_encode_end
+- timestamp_client_send
+- timestamp_server_recv
+- timestamp_decode_end
+- timestamp_infer_start
+- timestamp_infer_end
+- timestamp_track_end
+- timestamp_control_end
+- timestamp_server_send
+- timestamp_client_recv
+- timestamp_execute
+
+计算：
+
+1. 截图延迟
+2. 编码延迟
+3. 上行网络延迟
+4. 解码延迟
+5. 推理延迟
+6. 跟踪延迟
+7. Kalman / PID 控制延迟
+8. 回传延迟
+9. 执行延迟
+10. 端到端闭环延迟
+11. 平均延迟
+12. P95 延迟
+13. P99 延迟
+14. jitter
+15. 丢帧率
+
+优化原则：
+- 先找最大延迟项
+- 再找 P99 尖峰来源
+- 再找队列堆积位置
+- 最后才调模型和 PID 参数
+
+
+============================================================
+十、当前最终推荐组合
+============================================================
+
+第一版 MVP：
+
+客户端：
+- Windows：dxcam 截图
+- 编码：先 JPEG / H264 简化
+- 网络：UDP
+- 执行：SendInput / HID / 打印模拟
+
+服务器：
+- Ubuntu
+- Python 3.11
+- PyTorch YOLO26n
+- 简单目标中心计算
+- UDP 返回 dx / dy
+
+第二版稳定版：
+
+客户端：
+- Windows：DXGI + NVENC
+- Mac：ScreenCaptureKit + VideoToolbox
+- 网络：UDP / QUIC
+- 队列深度 1
+- watchdog
+
+服务器：
+- YOLO26n/s TensorRT FP16
+- ByteTrack
+- Kalman
+- PID
+- 完整延迟 metrics
+
+第三版优化版：
+
+- ROI 截图
+- ROI 编码
+- NVDEC 解码
+- TensorRT engine
+- 后处理 GPU 化
+- QUIC / WebRTC 对比
+- P99 延迟优化
+- 多客户端支持
+
+
+============================================================
+十一、最终结论
+============================================================
+
+当前最适合你的落地路线：
+
+1. 先采用分布式方案。
+2. 客户端只做截图、编码、传输、接收控制量、执行。
+3. NVIDIA 服务器统一做 YOLO26、TensorRT、ByteTrack、Kalman、PID。
+4. 第一阶段先用 PyTorch + UDP 快速跑通闭环。
+5. 第二阶段加入 ByteTrack、Kalman、PID。
+6. 第三阶段把 YOLO26 换成 TensorRT。
+7. 第四阶段优化 NVENC / VideoToolbox / QUIC / WebRTC。
+8. 全程记录每一段延迟，重点看 P99，而不是只看平均值。
+
+一句话：
+
+先跑通，再测量，再优化。
+不要先追最强模型，先把完整闭环和延迟指标做出来。
