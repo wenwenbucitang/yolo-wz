@@ -24,7 +24,9 @@ network:
   control_port: 6006         # ignored in TCP mode; controls return on same connection
 
 executor:
-  type: dry_run              # dry_run | quartz. 'hid' = placeholder.
+  type: dry_run              # dry_run | quartz | hid_serial
+  serial_port: /dev/cu.usbserial-210
+  serial_baud: 38400
   max_dx: 20.0
   max_dy: 20.0
   max_rate_px_per_s: 4000.0

@@ -8,6 +8,7 @@ dependencies = [
     "pillow>=10.0.0",
     "pyobjc-framework-Quartz>=10.0; platform_system == 'Darwin'",
     "PyYAML>=6.0",
+    "pyserial>=3.5",
 ]
 
 [project.scripts]

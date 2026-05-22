@@ -5,7 +5,15 @@ import time
 from typing import Optional, Sequence
 
 from .common import MetricsRegistry, cfg_get, cfg_resolve, load_yaml_config
-from .executor import AimContext, DryRunExecutor, ExecutorLimits, QuartzExecutor
+from .executor import (
+    AimContext,
+    BoardSerialExecutor,
+    DEFAULT_BOARD_SERIAL_BAUD,
+    DEFAULT_BOARD_SERIAL_PORT,
+    DryRunExecutor,
+    ExecutorLimits,
+    QuartzExecutor,
+)
 from .protocol import ControlPacket, now_ns
 from .transport import TcpClient, UdpClient
 
@@ -30,8 +38,16 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fps", type=float)
     parser.add_argument("--jpeg-quality", type=int)
     parser.add_argument("--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"))
-    parser.add_argument("--execute", action="store_true", default=None, help="move the mouse with Quartz")
+    parser.add_argument("--executor", choices=("dry_run", "quartz", "hid_serial"))
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        default=None,
+        help="enable execution; uses Quartz unless config/--executor selects hid_serial",
+    )
     parser.add_argument("--no-execute", action="store_true", help="force dry-run even if config enables Quartz")
+    parser.add_argument("--serial-port", help="CH340 serial port for executor.type=hid_serial")
+    parser.add_argument("--serial-baud", type=int, help="CH340 serial baud for executor.type=hid_serial")
     parser.add_argument("--max-dx", type=float)
     parser.add_argument("--max-dy", type=float)
     parser.add_argument("--max-rate", type=float, help="px/s rate limit")
@@ -50,13 +66,19 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     codec = cfg_get(config, "encode.codec", "jpeg")
     if codec not in (None, "jpeg"):
         print(f"[config] encode.codec={codec!r} is not implemented; using JPEG")
-    executor_type = cfg_get(config, "executor.type", "dry_run")
-    if executor_type not in (None, "dry_run", "quartz"):
+    executor_type = cfg_resolve(raw.executor, config, "executor.type", "dry_run")
+    if executor_type not in (None, "dry_run", "quartz", "hid_serial"):
         print(f"[config] executor.type={executor_type!r} is not implemented; using dry-run")
-    execute_from_config = executor_type == "quartz"
+        executor_type = "dry_run"
+    if raw.no_execute:
+        executor_type = "dry_run"
+    elif raw.execute and executor_type == "dry_run":
+        executor_type = "quartz"
+    execute_from_config = executor_type in ("quartz", "hid_serial")
 
     return argparse.Namespace(
         config=raw.config,
+        executor_type=executor_type,
         protocol=protocol,
         server=cfg_resolve(raw.server, config, "network.server_ip", "127.0.0.1"),
         video_port=int(cfg_resolve(raw.video_port, config, "network.video_port", 5000)),
@@ -65,6 +87,12 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         jpeg_quality=int(cfg_resolve(raw.jpeg_quality, config, "encode.jpeg_quality", 72)),
         roi=cfg_resolve(raw.roi, config, "capture.roi", None),
         execute=bool(False if raw.no_execute else raw.execute if raw.execute is not None else execute_from_config),
+        serial_port=str(
+            cfg_resolve(raw.serial_port, config, "executor.serial_port", DEFAULT_BOARD_SERIAL_PORT)
+        ),
+        serial_baud=int(
+            cfg_resolve(raw.serial_baud, config, "executor.serial_baud", DEFAULT_BOARD_SERIAL_BAUD)
+        ),
         max_dx=float(cfg_resolve(raw.max_dx, config, "executor.max_dx", 20.0)),
         max_dy=float(cfg_resolve(raw.max_dy, config, "executor.max_dy", 20.0)),
         max_rate=float(cfg_resolve(raw.max_rate, config, "executor.max_rate_px_per_s", 4000.0)),
@@ -93,7 +121,12 @@ def main() -> None:
         max_rate_px_per_s=args.max_rate,
         deadzone_px=args.deadzone_px,
     )
-    executor = QuartzExecutor(limits) if args.execute else DryRunExecutor()
+    if args.executor_type == "hid_serial":
+        executor = BoardSerialExecutor(limits, port=args.serial_port, baud=args.serial_baud)
+    elif args.executor_type == "quartz":
+        executor = QuartzExecutor(limits)
+    else:
+        executor = DryRunExecutor()
     metrics = MetricsRegistry(CLIENT_METRICS)
     frame_period = 1.0 / max(args.fps, 1.0)
     last_applied_frame = -1
@@ -103,7 +136,7 @@ def main() -> None:
     transport.start()
     print(
         f"mac client → {args.server}:{args.video_port} "
-        f"({args.protocol}, {'execute' if args.execute else 'dry-run'})"
+        f"({args.protocol}, {args.executor_type})"
     )
     try:
         while True:
@@ -166,6 +199,10 @@ def main() -> None:
     except KeyboardInterrupt:
         print("stopping mac client")
     finally:
+        executor.stop()
+        close = getattr(executor, "close", None)
+        if close is not None:
+            close()
         transport.close()
 
 
