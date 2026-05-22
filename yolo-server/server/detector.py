@@ -144,6 +144,12 @@ class UltralyticsPoseDetector(Detector):
     Reads `result.boxes`, `result.keypoints.xy`, `result.keypoints.conf`
     and computes the head point per-detection with the COCO head index
     list (override via `head_indices`).
+
+    `imgsz` is fixed at construction (default 640 — the YOLO26-pose native
+    input). Letting Ultralytics size letterboxing per-frame from
+    `packet.width/height` defeats the static-shape optimization that
+    cuDNN benchmark / TensorRT engines rely on; pinning it once means the
+    weights see a single input shape regardless of capture ROI changes.
     """
 
     def __init__(
@@ -152,6 +158,7 @@ class UltralyticsPoseDetector(Detector):
         target_class: Optional[int] = None,
         min_keypoint_conf: float = 0.35,
         head_indices: tuple[int, ...] = COCO_HEAD_KEYPOINTS,
+        imgsz: int = 640,
     ) -> None:
         from ultralytics import YOLO  # type: ignore
 
@@ -159,13 +166,14 @@ class UltralyticsPoseDetector(Detector):
         self.target_class = target_class
         self.min_keypoint_conf = min_keypoint_conf
         self.head_indices = head_indices
+        self.imgsz = int(imgsz)
 
     def detect(self, packet: VideoPacket) -> list[PoseDetection]:
         from PIL import Image
 
         image = Image.open(BytesIO(packet.payload)).convert("RGB")
         results = self.model.predict(
-            image, verbose=False, imgsz=max(packet.width, packet.height)
+            image, verbose=False, imgsz=self.imgsz
         )
         detections: list[PoseDetection] = []
         det_idx = 0
@@ -227,6 +235,7 @@ def build_detector(
     target_class: Optional[int],
     min_keypoint_conf: float = 0.35,
     head_indices: tuple[int, ...] = COCO_HEAD_KEYPOINTS,
+    imgsz: int = 640,
 ) -> Detector:
     if not model_path:
         print("no --model-path provided; using NullDetector (synthetic head) for transport testing")
@@ -237,6 +246,7 @@ def build_detector(
             target_class=target_class,
             min_keypoint_conf=min_keypoint_conf,
             head_indices=head_indices,
+            imgsz=imgsz,
         )
     except ImportError as exc:
         print(f"ultralytics not available ({exc}); falling back to NullDetector")

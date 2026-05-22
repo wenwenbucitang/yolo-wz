@@ -1,17 +1,29 @@
 from __future__ import annotations
 
 import argparse
-from typing import Sequence
+from typing import Any, Sequence
 
 from .common import MetricsRegistry, cfg_get, cfg_resolve, load_yaml_config
 from .controller import PidConfig, PidController
 from .detector import build_detector
 from .estimator import KalmanConfig, KalmanEstimator2D
-from .pipeline import METRIC_NAMES, InferencePipeline, PipelineConfig
+from .pipeline import METRIC_SPECS, InferencePipeline, PipelineConfig
 from .pose.head_selector import COCO_HEAD_KEYPOINTS
 from .pose.keypoint_filter import KeypointFilter, KeypointFilterConfig
 from .service import Service, ServiceConfig
 from .tracker import TrackerConfig, build_tracker
+
+
+def _resolve_imgsz(raw: Any) -> int:
+    """`model.input_size` accepts either a scalar (`640`) or a `[w, h]` list.
+    Ultralytics takes a single int and letterboxes to the longer edge, so we
+    collapse the list with max(); square models are unaffected.
+    """
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return 640
+        return int(max(raw))
+    return int(raw)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -89,6 +101,10 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         lost_after_frames=int(
             cfg_resolve(raw.lost_after_frames, config, "pose.lost_after_frames", 10)
         ),
+        filter_reject_reset_after=int(
+            cfg_get(config, "pose.filter_reject_reset_after", 30)
+        ),
+        imgsz=_resolve_imgsz(cfg_get(config, "model.input_size", 640)),
         kp_x=float(kp),
         kd_x=float(kd),
         ki_x=float(ki),
@@ -146,6 +162,7 @@ def main() -> None:
         args.target_class,
         min_keypoint_conf=args.min_keypoint_conf,
         head_indices=tuple(int(i) for i in args.head_keypoints),
+        imgsz=args.imgsz,
     )
     tracker = build_tracker(
         args.tracker_type,
@@ -178,7 +195,7 @@ def main() -> None:
             deadzone_px=args.deadzone,
         )
     )
-    metrics = MetricsRegistry(METRIC_NAMES)
+    metrics = MetricsRegistry(METRIC_SPECS)
     pipeline = InferencePipeline(
         detector=detector,
         tracker=tracker,
@@ -189,6 +206,7 @@ def main() -> None:
             latency_compensation_ms=args.latency_comp_ms,
             min_head_conf=args.min_head_conf,
             lost_after_frames=args.lost_after_frames,
+            filter_reject_reset_after=args.filter_reject_reset_after,
         ),
         keypoint_filter=KeypointFilter(
             KeypointFilterConfig(min_head_conf=args.min_head_conf)
