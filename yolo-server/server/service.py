@@ -145,33 +145,57 @@ class Service:
             self.stop()
 
     def _handle_tcp_client(self, conn: socket.socket, client_addr: tuple[str, int]) -> None:
-        while not self._stop.is_set():
-            try:
-                data = self._recv_framed(conn)
-            except OSError as exc:
-                print(f"tcp receive failed from {client_addr}: {exc}")
-                return
-            if data is None:
-                continue
+        slot: LatestSlot[ReceivedFrame] = LatestSlot()
+        client_done = threading.Event()
 
-            recv_ns = now_ns()
-            try:
-                packet = decode_video(data)
-            except ValueError as exc:
-                print(f"drop bad TCP packet from {client_addr}: {exc}")
-                continue
+        def receive_latest() -> None:
+            while not self._stop.is_set() and not client_done.is_set():
+                try:
+                    data = self._recv_framed(conn)
+                except OSError as exc:
+                    print(f"tcp receive failed from {client_addr}: {exc}")
+                    client_done.set()
+                    slot.close()
+                    return
+                if data is None:
+                    continue
 
-            age_ms = (now_ns() - packet.timestamp_capture_ns) / 1_000_000.0
-            if age_ms > self.config.max_frame_age_ms:
-                self._dropped_stale += 1
-                continue
+                recv_ns = now_ns()
+                try:
+                    packet = decode_video(data)
+                except ValueError as exc:
+                    print(f"drop bad TCP packet from {client_addr}: {exc}")
+                    continue
+                slot.put(ReceivedFrame(packet, client_addr, recv_ns))
 
-            control = self.pipeline.run(packet, recv_ns)
-            try:
-                self._send_framed(conn, encode_control(control))
-            except OSError as exc:
-                print(f"send TCP control failed: {exc}")
-                return
+        recv_thread = threading.Thread(
+            target=receive_latest,
+            name=f"tcp-recv-{client_addr[0]}:{client_addr[1]}",
+            daemon=True,
+        )
+        recv_thread.start()
+
+        try:
+            while not self._stop.is_set() and not client_done.is_set():
+                frame = slot.get(timeout=0.25)
+                if frame is None:
+                    continue
+
+                age_ms = (now_ns() - frame.packet.timestamp_capture_ns) / 1_000_000.0
+                if age_ms > self.config.max_frame_age_ms:
+                    self._dropped_stale += 1
+                    continue
+
+                control = self.pipeline.run(frame.packet, frame.recv_ns)
+                try:
+                    self._send_framed(conn, encode_control(control))
+                except OSError as exc:
+                    print(f"send TCP control failed: {exc}")
+                    return
+        finally:
+            client_done.set()
+            slot.close()
+            recv_thread.join(timeout=1.0)
 
     def _recv_framed(self, conn: socket.socket) -> Optional[bytes]:
         size_bytes = self._recv_exact(conn, 4)

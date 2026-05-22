@@ -10,7 +10,7 @@ packages share an identical wire format and minimal shared utilities.
 │  capture     │                         │   ↓ LatestSlot   │
 │  encode JPEG │                         │   inference loop │
 │  send UDP    │                         │     Detector     │
-│  recv ctl    │◀── UDP control packet ──│     IouTracker   │
+│  recv ctl    │◀── UDP control packet ──│     ByteTracker  │
 │  watchdog    │                         │     Kalman       │
 │  apply / log │                         │     PID          │
 └──────────────┘                         │   send thread    │
@@ -35,8 +35,10 @@ Every stage timestamp the doc §9 requires is carried in the packet:
 
 - `detector.py` — `Detector` interface, `NullDetector` (synthetic moving
   target for transport tests), `UltralyticsDetector` (lazy import).
-- `tracker.py` — `IouTracker`: greedy IoU + ID-stable + lost_count. Note
-  it is **not** ByteTrack; swap in `bytetracker` later.
+- `tracker.py` — `ByteTracker`: ByteTrack-style two-stage IoU association
+  with high-confidence matching, low-confidence rescue matching, stable
+  `track_id`, and `track_buffer` survival. `IouTracker` remains available
+  behind `tracker.type: iou` for fallback and comparison.
 - `estimator.py` — `KalmanEstimator2D`: hand-rolled constant-velocity 4D
   state, 2D measurement, FilterPy-shaped API. No numpy required.
 - `controller.py` — `PidController`: per-axis PID with deadzone, output

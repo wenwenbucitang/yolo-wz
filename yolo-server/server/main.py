@@ -11,7 +11,7 @@ from .pipeline import METRIC_NAMES, InferencePipeline, PipelineConfig
 from .pose.head_selector import COCO_HEAD_KEYPOINTS
 from .pose.keypoint_filter import KeypointFilter, KeypointFilterConfig
 from .service import Service, ServiceConfig
-from .tracker import IouTracker, TrackerConfig
+from .tracker import TrackerConfig, build_tracker
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -29,6 +29,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-step", type=float)
     parser.add_argument("--deadzone", type=float)
     parser.add_argument("--track-thresh", type=float)
+    parser.add_argument("--tracker-type", choices=("iou", "bytetrack"))
+    parser.add_argument("--track-high-thresh", type=float)
+    parser.add_argument("--track-low-thresh", type=float)
+    parser.add_argument("--new-track-thresh", type=float)
     parser.add_argument("--match-iou", type=float)
     parser.add_argument("--track-buffer", type=int)
     parser.add_argument("--kalman-process-noise", type=float)
@@ -44,9 +48,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     config = load_yaml_config(raw.config)
-    tracker_type = cfg_get(config, "tracker.type", "iou")
-    if tracker_type not in (None, "iou"):
-        print(f"[config] tracker.type={tracker_type!r} is not implemented; using in-repo IouTracker")
+    tracker_type = cfg_resolve(raw.tracker_type, config, "tracker.type", "bytetrack")
+    if tracker_type not in ("iou", "bytetrack"):
+        print(f"[config] tracker.type={tracker_type!r} unknown; using iou")
+        tracker_type = "iou"
     model_task = cfg_get(config, "model.task")
     if model_task not in (None, "pose"):
         print(f"[config] model.task={model_task!r} not implemented; pose pipeline is the only Stage-2 mode")
@@ -92,7 +97,27 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         ki_y=float(cfg_get(config, "pid.ki_y", ki) if raw.ki is None else raw.ki),
         max_step=float(cfg_resolve(raw.max_step, config, "pid.max_step", 20.0)),
         deadzone=float(cfg_resolve(raw.deadzone, config, "pid.deadzone_px", 3.0)),
+        tracker_type=tracker_type,
         track_thresh=float(cfg_resolve(raw.track_thresh, config, "tracker.track_thresh", 0.5)),
+        track_high_thresh=float(
+            raw.track_high_thresh
+            if raw.track_high_thresh is not None
+            else (
+                raw.track_thresh
+                if raw.track_thresh is not None
+                else cfg_get(
+                    config,
+                    "tracker.track_high_thresh",
+                    cfg_get(config, "tracker.track_thresh", 0.5),
+                )
+            )
+        ),
+        track_low_thresh=float(
+            cfg_resolve(raw.track_low_thresh, config, "tracker.track_low_thresh", 0.1)
+        ),
+        new_track_thresh=float(
+            cfg_resolve(raw.new_track_thresh, config, "tracker.new_track_thresh", 0.6)
+        ),
         match_iou=float(cfg_resolve(raw.match_iou, config, "tracker.match_thresh", 0.3)),
         track_buffer=int(cfg_resolve(raw.track_buffer, config, "tracker.track_buffer", 30)),
         kalman_process_noise=float(
@@ -122,11 +147,16 @@ def main() -> None:
         min_keypoint_conf=args.min_keypoint_conf,
         head_indices=tuple(int(i) for i in args.head_keypoints),
     )
-    tracker = IouTracker(
+    tracker = build_tracker(
+        args.tracker_type,
         TrackerConfig(
             track_thresh=args.track_thresh,
             match_iou_thresh=args.match_iou,
             track_buffer=args.track_buffer,
+            track_high_thresh=args.track_high_thresh,
+            track_low_thresh=args.track_low_thresh,
+            new_track_thresh=args.new_track_thresh,
+            min_head_conf=args.min_head_conf,
         )
     )
     estimator = KalmanEstimator2D(

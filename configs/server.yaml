@@ -28,9 +28,12 @@ pose:
   lost_after_frames: 10
 
 tracker:
-  type: iou                  # 'iou' = in-repo IouTracker. 'bytetrack' = placeholder.
-  track_thresh: 0.5
-  match_thresh: 0.3          # alias of match_iou_thresh
+  type: bytetrack            # 'bytetrack' = two-stage ByteTrack-style tracker; 'iou' keeps old fallback.
+  track_thresh: 0.5          # legacy alias used by IouTracker and as ByteTrack high threshold fallback.
+  track_high_thresh: 0.5
+  track_low_thresh: 0.1
+  new_track_thresh: 0.6
+  match_thresh: 0.3          # IoU floor for accepting a match.
   track_buffer: 30
 
 kalman:

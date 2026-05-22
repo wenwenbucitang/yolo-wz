@@ -19,7 +19,7 @@ encode:
 
 network:
   protocol: tcp              # tcp works through AutoDL custom service mappings
-  server_ip: connect.bjb2.seetacloud.com
+  server_ip: connect.westd.seetacloud.com
   video_port: 6006           # override with the public mapped port from AutoDL
   control_port: 6006         # ignored in TCP mode; controls return on same connection
 

@@ -56,16 +56,20 @@ Both configs default to dry-run. Add `--execute` only when you intentionally wan
 ```bash
 python3 -m compileall -q yolo-server/server win-app/app mac-app/app tools
 python3 tools/config_smoke_test.py
+python3 tools/bytetrack_smoke_test.py
 python3 tools/loopback_test.py --frames 6
 ```
 
-The smoke test checks config loading, CLI override behavior, and that `app.main` imports do not require Pillow/ImageGrab/Quartz/dxcam.
+The smoke tests check config loading, CLI override behavior, ByteTrack two-stage ID retention, and that `app.main` imports do not require Pillow/ImageGrab/Quartz/dxcam.
 
 ## Stage 3/4 Gaps
 
 These fields are documented placeholders, not active implementations yet:
 
-- Real ByteTrack integration. `server/tracker.py` still uses the in-repo `IouTracker`.
+- Full upstream YOLOX ByteTrack parity. `server/tracker.py` now has an in-repo
+  ByteTrack-style two-stage IoU tracker, but it intentionally does not add a
+  separate per-track Kalman model because downstream head tracking already
+  owns Kalman smoothing.
 - TensorRT export/runtime. `model.engine_path`, FP16, ONNX, and `trtexec` benchmarking are not wired.
 - Windows NVENC and Mac VideoToolbox encoding. Clients still encode JPEG with Pillow.
 - Server NVDEC and GPU-side postprocess/NMS.

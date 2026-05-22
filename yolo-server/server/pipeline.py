@@ -9,7 +9,7 @@ from .detector import Detector
 from .estimator import KalmanEstimator2D
 from .pose.keypoint_filter import KeypointFilter, KeypointFilterConfig
 from .protocol import ControlPacket, VideoPacket, now_ns
-from .tracker import IouTracker, Track
+from .tracker import Track, Tracker
 
 
 @dataclass(slots=True)
@@ -41,14 +41,14 @@ METRIC_NAMES = (
 
 
 class InferencePipeline:
-    """Detector → IouTracker → KalmanEstimator(head) → PidController in one place.
+    """Detector → tracker → KalmanEstimator(head) → PidController in one place.
 
     Synchronous: run() takes one VideoPacket and returns one ControlPacket.
     Threading lives in `service.py`. This keeps the per-frame logic testable
     without any IO.
 
-    Targeting (Stage-2): the IoU tracker still maintains track_id off the
-    bbox, but Kalman/PID are driven by the head keypoint center of the
+    Targeting (Stage-2): the tracker maintains track_id off the bbox,
+    but Kalman/PID are driven by the head keypoint center of the
     selected track. When `head_confidence < min_head_conf` the filter
     only predicts (no update). After `lost_after_frames` consecutive
     invalid-head frames the pipeline reports mode=lost.
@@ -57,7 +57,7 @@ class InferencePipeline:
     def __init__(
         self,
         detector: Detector,
-        tracker: IouTracker,
+        tracker: Tracker,
         estimator: KalmanEstimator2D,
         controller: PidController,
         metrics: MetricsRegistry,
@@ -210,7 +210,7 @@ class InferencePipeline:
             return None
         if self._active_target_id is not None:
             for track in tracks:
-                if track.track_id == self._active_target_id and track.confidence >= self.config.min_box_confidence:
+                if track.track_id == self._active_target_id:
                     return track
         return self.tracker.main_target(
             [t for t in tracks if t.confidence >= self.config.min_box_confidence]

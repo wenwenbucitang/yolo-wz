@@ -26,6 +26,10 @@ def main() -> int:
     _assert(server_args.protocol == "tcp", "server YAML/default protocol should load")
     _assert(server_args.control_port == 6006, "server YAML/default control_port should load")
     _assert(server_args.metrics_interval_s == 0, "server CLI metrics interval should override YAML")
+    _assert(server_args.tracker_type == "bytetrack", "server YAML should enable ByteTrack")
+    _assert(server_args.track_high_thresh == 0.5, "server ByteTrack high threshold should load")
+    _assert(server_args.track_low_thresh == 0.1, "server ByteTrack low threshold should load")
+    _assert(server_args.new_track_thresh == 0.6, "server ByteTrack new-track threshold should load")
 
     # Pose weight must exist locally — purely a path-existence check, no
     # ultralytics import, no download, no inference.
