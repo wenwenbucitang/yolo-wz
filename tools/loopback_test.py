@@ -31,6 +31,10 @@ def main() -> int:
                 sys.executable,
                 "-m",
                 "server.main",
+                # Pin the protocol explicitly: the global default is now QUIC,
+                # but this test's whole point is to exercise the UDP path.
+                "--protocol",
+                "udp",
                 "--metrics-interval-s",
                 "0",
                 "--host",

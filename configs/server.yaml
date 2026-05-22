@@ -3,7 +3,7 @@
 # CLI > YAML > built-in defaults. Unimplemented placeholders log a warning.
 
 service:
-  protocol: tcp                  # tcp | udp | quic. QUIC requires the `quic:` block below.
+  protocol: quic                 # quic | tcp | udp. QUIC is the default; requires the `quic:` block below.
   host: 0.0.0.0
   video_port: 6006
   control_port: 6006             # ignored in TCP/QUIC mode (same connection carries control)
@@ -13,8 +13,11 @@ service:
 # QUIC settings — honored only when service.protocol == "quic".
 # Generate dev certs once with `python3 tools/generate_quic_cert.py`.
 quic:
-  cert_file: configs/certs/server.pem
-  key_file: configs/certs/server.key
+  # Paths are resolved relative to *this* YAML file's directory (so `configs/`),
+  # not to the cwd of `python3 -m server.main`. That means the same config
+  # works whether you launch from repo root or from `yolo-server/`.
+  cert_file: certs/server.pem
+  key_file: certs/server.key
   alpn: yolo-quic/1
   max_datagram_size: 1100        # outgoing chunk size; sits below QUIC's default 1280-byte MTU after headers
   idle_timeout_s: 30.0

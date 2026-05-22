@@ -1,10 +1,27 @@
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from typing import Optional, Sequence
 
 from .common import MetricsRegistry, cfg_get, cfg_resolve, load_yaml_config
+
+
+def _resolve_path(value: Optional[str], config_path: Optional[str]) -> Optional[str]:
+    """Resolve a config-derived path against the YAML file's parent directory.
+    Mirrors `yolo-server/server/main.py:_resolve_path`. Absolute paths and CLI
+    overrides are honored as-is; relative YAML values get re-rooted under the
+    YAML file's directory so `--config ../configs/client_mac.yaml` works no
+    matter where you run it from. Without a config file, cwd is used.
+    """
+    if not value:
+        return value
+    if os.path.isabs(value):
+        return value
+    if not config_path:
+        return value
+    return os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(config_path)), value))
 from .executor import AimContext, DryRunExecutor, ExecutorLimits, QuartzExecutor
 from .protocol import ControlPacket, now_ns
 from .transport import TcpClient, UdpClient
@@ -73,10 +90,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     config = load_yaml_config(raw.config)
-    protocol = cfg_resolve(raw.protocol, config, "network.protocol", "udp")
+    protocol = cfg_resolve(raw.protocol, config, "network.protocol", "quic")
     if protocol not in ("udp", "tcp", "quic"):
-        print(f"[config] network.protocol={protocol!r} is not implemented; using UDP")
-        protocol = "udp"
+        print(f"[config] network.protocol={protocol!r} is not implemented; using QUIC")
+        protocol = "quic"
     codec = cfg_get(config, "encode.codec", "jpeg")
     if codec not in (None, "jpeg"):
         print(f"[config] encode.codec={codec!r} is not implemented; using JPEG")
@@ -107,7 +124,9 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
             cfg_resolve(raw.metrics_interval_s, config, "metrics.interval_s", 2.0)
         ),
         quic_server_name=cfg_resolve(raw.quic_server_name, config, "quic.server_name", None),
-        quic_ca_file=cfg_resolve(raw.quic_ca_file, config, "quic.ca_file", None),
+        quic_ca_file=_resolve_path(
+            cfg_resolve(raw.quic_ca_file, config, "quic.ca_file", None), raw.config
+        ),
         quic_insecure=bool(
             cfg_resolve(raw.quic_insecure, config, "quic.insecure", False)
         ),

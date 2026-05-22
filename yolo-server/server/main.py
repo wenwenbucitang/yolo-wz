@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import argparse
-from typing import Any, Sequence
+import os
+from typing import Any, Optional, Sequence
 
 from .common import MetricsRegistry, cfg_get, cfg_resolve, load_yaml_config
 from .controller import PidConfig, PidController
@@ -12,6 +13,27 @@ from .pose.head_selector import COCO_HEAD_KEYPOINTS
 from .pose.keypoint_filter import KeypointFilter, KeypointFilterConfig
 from .service import Service, ServiceConfig
 from .tracker import TrackerConfig, build_tracker
+
+
+def _resolve_path(value: Optional[str], config_path: Optional[str]) -> Optional[str]:
+    """Resolve a config-derived path against the YAML file's parent directory.
+
+    Why: cert / key paths in `configs/server.yaml` are written relative to the
+    repo root (`configs/certs/server.pem`), but the user typically runs
+    `python3 -m server.main --config ../configs/server.yaml` from
+    `yolo-server/`, where that relative path resolves to the wrong place. CLI
+    overrides and absolute paths are honored as-is; relative values are
+    re-rooted at the YAML file's parent so the config "just works" from any
+    cwd. When no YAML was given, cwd is used (matches the pre-resolution
+    behavior).
+    """
+    if not value:
+        return value
+    if os.path.isabs(value):
+        return value
+    if not config_path:
+        return value
+    return os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(config_path)), value))
 
 
 def _resolve_imgsz(raw: Any) -> int:
@@ -84,10 +106,10 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     kp = cfg_resolve(raw.kp, config, "pid.kp_x", 0.2)
     kd = cfg_resolve(raw.kd, config, "pid.kd_x", 0.05)
     ki = cfg_resolve(raw.ki, config, "pid.ki_x", 0.0)
-    protocol = cfg_resolve(raw.protocol, config, "service.protocol", "udp")
+    protocol = cfg_resolve(raw.protocol, config, "service.protocol", "quic")
     if protocol not in ("udp", "tcp", "quic"):
-        print(f"[config] service.protocol={protocol!r} is not implemented; using UDP")
-        protocol = "udp"
+        print(f"[config] service.protocol={protocol!r} is not implemented; using QUIC")
+        protocol = "quic"
     return argparse.Namespace(
         config=raw.config,
         protocol=protocol,
@@ -156,8 +178,12 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         metrics_interval_s=float(
             cfg_resolve(raw.metrics_interval_s, config, "service.metrics_interval_s", 2.0)
         ),
-        quic_cert_file=cfg_resolve(raw.quic_cert, config, "quic.cert_file", None),
-        quic_key_file=cfg_resolve(raw.quic_key, config, "quic.key_file", None),
+        quic_cert_file=_resolve_path(
+            cfg_resolve(raw.quic_cert, config, "quic.cert_file", None), raw.config
+        ),
+        quic_key_file=_resolve_path(
+            cfg_resolve(raw.quic_key, config, "quic.key_file", None), raw.config
+        ),
         quic_alpn=cfg_resolve(raw.quic_alpn, config, "quic.alpn", None),
         quic_max_datagram_size=int(
             cfg_resolve(raw.quic_max_datagram_size, config, "quic.max_datagram_size", 1100)

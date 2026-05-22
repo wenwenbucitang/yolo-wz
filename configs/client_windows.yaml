@@ -18,8 +18,8 @@ encode:
   gop: 30
 
 network:
-  protocol: tcp              # tcp | udp | quic. QUIC requires the `quic:` block below.
-  server_ip: connect.bjb2.seetacloud.com
+  protocol: quic             # quic | tcp | udp. QUIC is the default; requires the `quic:` block below.
+  server_ip: 117.50.44.64
   video_port: 6006           # override with the public mapped port from AutoDL
   control_port: 6006         # ignored in TCP/QUIC mode; controls return on same connection
 

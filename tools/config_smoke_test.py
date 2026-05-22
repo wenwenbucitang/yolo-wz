@@ -23,7 +23,21 @@ def main() -> int:
         )
     )
     _assert(server_args.video_port == 26000, "server CLI video-port should override YAML")
-    _assert(server_args.protocol == "tcp", "server YAML/default protocol should load")
+    _assert(server_args.protocol == "quic", "server YAML default protocol must be QUIC")
+    # When QUIC is the default, cert/key paths from YAML must resolve to absolute
+    # paths under the YAML file's directory regardless of where we ran from.
+    _assert(
+        server_args.quic_cert_file is not None
+        and Path(server_args.quic_cert_file).is_absolute()
+        and Path(server_args.quic_cert_file).name == "server.pem",
+        f"quic.cert_file must resolve to an absolute server.pem path, got {server_args.quic_cert_file!r}",
+    )
+    _assert(
+        server_args.quic_key_file is not None
+        and Path(server_args.quic_key_file).is_absolute()
+        and Path(server_args.quic_key_file).name == "server.key",
+        f"quic.key_file must resolve to an absolute server.key path, got {server_args.quic_key_file!r}",
+    )
     _assert(server_args.control_port == 6006, "server YAML/default control_port should load")
     _assert(server_args.metrics_interval_s == 0, "server CLI metrics interval should override YAML")
     _assert(server_args.tracker_type == "bytetrack", "server YAML should enable ByteTrack")
@@ -82,7 +96,7 @@ def main() -> int:
         )
     )
     _assert(mac_args.fps == 88, "mac CLI fps should override YAML")
-    _assert(mac_args.protocol == "tcp", "mac YAML/default protocol should load")
+    _assert(mac_args.protocol == "quic", "mac YAML default protocol must be QUIC")
     _assert(mac_args.video_port == 6006, "mac YAML/default video_port should load")
     _assert(mac_args.control_port == 26011, "mac CLI control-port should override YAML")
     _assert(mac_args.execute is False, "mac default config must stay dry-run")
