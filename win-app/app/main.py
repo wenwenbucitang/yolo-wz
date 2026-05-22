@@ -48,6 +48,11 @@ class RunConfig:
     max_control_age_ms: float = 120.0
     metrics_interval_s: float = 2.0
     hotkey: Optional[str] = "right_mouse"
+    # QUIC fields — honored only when protocol == "quic".
+    quic_server_name: Optional[str] = None
+    quic_ca_file: Optional[str] = None
+    quic_insecure: bool = False
+    quic_max_datagram_size: int = 1100
 
 
 LogFn = Callable[[str], None]
@@ -56,7 +61,14 @@ LogFn = Callable[[str], None]
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Windows vision-control client")
     parser.add_argument("--config", help="YAML config path; CLI values override it")
-    parser.add_argument("--protocol", choices=("udp", "tcp"))
+    parser.add_argument("--protocol", choices=("udp", "tcp", "quic"))
+    parser.add_argument("--quic-server-name", help="SNI / cert CN for QUIC TLS (default: --server)")
+    parser.add_argument("--quic-ca-file", help="PEM CA bundle to verify QUIC server cert")
+    parser.add_argument(
+        "--quic-insecure", action="store_true", default=None,
+        help="accept the QUIC server's self-signed cert without verification (loopback only)",
+    )
+    parser.add_argument("--quic-max-datagram-size", type=int, help="QUIC DATAGRAM size limit (default: 1200)")
     parser.add_argument("--server")
     parser.add_argument("--video-port", type=int)
     parser.add_argument("--control-port", type=int)
@@ -83,7 +95,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def build_run_config(raw: argparse.Namespace) -> RunConfig:
     config = load_yaml_config(raw.config)
     protocol = cfg_resolve(raw.protocol, config, "network.protocol", "udp")
-    if protocol not in ("udp", "tcp"):
+    if protocol not in ("udp", "tcp", "quic"):
         print(f"[config] network.protocol={protocol!r} is not implemented; using UDP")
         protocol = "udp"
     codec = cfg_get(config, "encode.codec", "jpeg")
@@ -122,6 +134,14 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
             cfg_resolve(raw.metrics_interval_s, config, "metrics.interval_s", 2.0)
         ),
         hotkey=cfg_resolve(raw.hotkey, config, "executor.hotkey", "right_mouse"),
+        quic_server_name=cfg_resolve(raw.quic_server_name, config, "quic.server_name", None),
+        quic_ca_file=cfg_resolve(raw.quic_ca_file, config, "quic.ca_file", None),
+        quic_insecure=bool(
+            cfg_resolve(raw.quic_insecure, config, "quic.insecure", False)
+        ),
+        quic_max_datagram_size=int(
+            cfg_resolve(raw.quic_max_datagram_size, config, "quic.max_datagram_size", 1100)
+        ),
     )
 
 
@@ -143,8 +163,21 @@ def run(
 
     roi = Roi(*cfg.roi) if cfg.roi else None
     capture = WindowsCapture(roi=roi, jpeg_quality=cfg.jpeg_quality)
-    transport_cls = TcpClient if cfg.protocol == "tcp" else UdpClient
-    transport = transport_cls(cfg.server, cfg.video_port, cfg.control_port)
+    if cfg.protocol == "quic":
+        from .transport_quic import QuicClient
+
+        transport = QuicClient(
+            cfg.server,
+            cfg.video_port,
+            cfg.control_port,
+            server_name=cfg.quic_server_name or cfg.server,
+            ca_file=cfg.quic_ca_file,
+            insecure=cfg.quic_insecure,
+            max_datagram_size=cfg.quic_max_datagram_size,
+        )
+    else:
+        transport_cls = TcpClient if cfg.protocol == "tcp" else UdpClient
+        transport = transport_cls(cfg.server, cfg.video_port, cfg.control_port)
     limits = ExecutorLimits(
         max_dx=cfg.max_dx,
         max_dy=cfg.max_dy,

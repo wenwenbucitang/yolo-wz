@@ -29,7 +29,12 @@ def _resolve_imgsz(raw: Any) -> int:
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="YOLO control server")
     parser.add_argument("--config", help="YAML config path; CLI values override it")
-    parser.add_argument("--protocol", choices=("udp", "tcp"))
+    parser.add_argument("--protocol", choices=("udp", "tcp", "quic"))
+    parser.add_argument("--quic-cert", help="QUIC TLS cert PEM (required when --protocol quic)")
+    parser.add_argument("--quic-key", help="QUIC TLS private key PEM (required when --protocol quic)")
+    parser.add_argument("--quic-alpn", help="QUIC ALPN identifier (default: yolo-quic/1)")
+    parser.add_argument("--quic-max-datagram-size", type=int, help="QUIC DATAGRAM size limit (default: 1200)")
+    parser.add_argument("--quic-idle-timeout-s", type=float, help="QUIC idle timeout in seconds (default: 30)")
     parser.add_argument("--host")
     parser.add_argument("--video-port", type=int)
     parser.add_argument("--control-port", type=int)
@@ -80,7 +85,7 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     kd = cfg_resolve(raw.kd, config, "pid.kd_x", 0.05)
     ki = cfg_resolve(raw.ki, config, "pid.ki_x", 0.0)
     protocol = cfg_resolve(raw.protocol, config, "service.protocol", "udp")
-    if protocol not in ("udp", "tcp"):
+    if protocol not in ("udp", "tcp", "quic"):
         print(f"[config] service.protocol={protocol!r} is not implemented; using UDP")
         protocol = "udp"
     return argparse.Namespace(
@@ -150,6 +155,15 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         ),
         metrics_interval_s=float(
             cfg_resolve(raw.metrics_interval_s, config, "service.metrics_interval_s", 2.0)
+        ),
+        quic_cert_file=cfg_resolve(raw.quic_cert, config, "quic.cert_file", None),
+        quic_key_file=cfg_resolve(raw.quic_key, config, "quic.key_file", None),
+        quic_alpn=cfg_resolve(raw.quic_alpn, config, "quic.alpn", None),
+        quic_max_datagram_size=int(
+            cfg_resolve(raw.quic_max_datagram_size, config, "quic.max_datagram_size", 1100)
+        ),
+        quic_idle_timeout_s=float(
+            cfg_resolve(raw.quic_idle_timeout_s, config, "quic.idle_timeout_s", 30.0)
         ),
     )
 
@@ -221,6 +235,11 @@ def main() -> None:
             protocol=args.protocol,
             max_frame_age_ms=args.max_frame_age_ms,
             metrics_log_interval_s=args.metrics_interval_s,
+            quic_cert_file=args.quic_cert_file,
+            quic_key_file=args.quic_key_file,
+            quic_alpn=args.quic_alpn,
+            quic_max_datagram_size=args.quic_max_datagram_size,
+            quic_idle_timeout_s=args.quic_idle_timeout_s,
         ),
     )
     service.serve_forever()

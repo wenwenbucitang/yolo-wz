@@ -1,2 +1,0 @@
-[console_scripts]
-yolo-win-client = app.main:main

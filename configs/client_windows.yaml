@@ -18,10 +18,17 @@ encode:
   gop: 30
 
 network:
-  protocol: tcp              # tcp works through AutoDL custom service mappings
+  protocol: tcp              # tcp | udp | quic. QUIC requires the `quic:` block below.
   server_ip: connect.bjb2.seetacloud.com
   video_port: 6006           # override with the public mapped port from AutoDL
-  control_port: 6006         # ignored in TCP mode; controls return on same connection
+  control_port: 6006         # ignored in TCP/QUIC mode; controls return on same connection
+
+# QUIC client settings — honored only when network.protocol == "quic".
+quic:
+  server_name: null          # SNI / cert CN; null = use network.server_ip
+  ca_file: null              # PEM CA bundle for verifying the server cert; null + insecure=true for dev
+  insecure: false            # accept self-signed; flip to true ONLY for 127.0.0.1 loopback
+  max_datagram_size: 1100
 
 executor:
   type: dry_run              # dry_run | sendinput. 'hid' = placeholder.

@@ -3,12 +3,21 @@
 # CLI > YAML > built-in defaults. Unimplemented placeholders log a warning.
 
 service:
-  protocol: tcp
+  protocol: tcp                  # tcp | udp | quic. QUIC requires the `quic:` block below.
   host: 0.0.0.0
   video_port: 6006
-  control_port: 6006             # ignored in TCP mode; controls return on same connection
+  control_port: 6006             # ignored in TCP/QUIC mode (same connection carries control)
   max_frame_age_ms: 200.0
   metrics_interval_s: 2.0
+
+# QUIC settings — honored only when service.protocol == "quic".
+# Generate dev certs once with `python3 tools/generate_quic_cert.py`.
+quic:
+  cert_file: configs/certs/server.pem
+  key_file: configs/certs/server.key
+  alpn: yolo-quic/1
+  max_datagram_size: 1100        # outgoing chunk size; sits below QUIC's default 1280-byte MTU after headers
+  idle_timeout_s: 30.0
 
 model:
   task: pose                              # 'pose' = YOLO26-pose head targeting

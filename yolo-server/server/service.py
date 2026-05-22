@@ -30,6 +30,13 @@ class ServiceConfig:
     protocol: str = "udp"
     max_frame_age_ms: float = 200.0
     metrics_log_interval_s: float = 2.0
+    # QUIC-only fields. Ignored unless protocol == "quic"; required when it is.
+    # Cert/key are absolute or repo-relative paths to PEM-encoded files.
+    quic_cert_file: Optional[str] = None
+    quic_key_file: Optional[str] = None
+    quic_alpn: Optional[str] = None
+    quic_max_datagram_size: int = 1100
+    quic_idle_timeout_s: float = 30.0
 
 
 class Service:
@@ -53,6 +60,9 @@ class Service:
     def serve_forever(self) -> None:
         if self.config.protocol == "tcp":
             self._serve_tcp_forever()
+            return
+        if self.config.protocol == "quic":
+            self._serve_quic_forever()
             return
 
         self._recv_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -115,6 +125,34 @@ class Service:
                 continue
             self._last_client = (client_addr[0], self.config.control_port)
             self._slot.put(ReceivedFrame(packet, client_addr, recv_ns))
+
+    def _serve_quic_forever(self) -> None:
+        from .quic_protocol import ALPN, DEFAULT_MAX_DATAGRAM_SIZE
+        from .service_quic import QuicServiceConfig, serve_quic
+
+        if not self.config.quic_cert_file or not self.config.quic_key_file:
+            raise RuntimeError(
+                "service.protocol=quic requires quic.cert_file and quic.key_file in "
+                "the server config (or the equivalent --quic-cert / --quic-key CLI "
+                "flags). Generate dev certs with `python3 tools/generate_quic_cert.py`."
+            )
+        cfg = QuicServiceConfig(
+            host=self.config.host,
+            port=self.config.video_port,
+            cert_file=self.config.quic_cert_file,
+            key_file=self.config.quic_key_file,
+            alpn=self.config.quic_alpn or ALPN,
+            max_datagram_size=self.config.quic_max_datagram_size or DEFAULT_MAX_DATAGRAM_SIZE,
+            idle_timeout_s=self.config.quic_idle_timeout_s,
+            max_frame_age_ms=self.config.max_frame_age_ms,
+            metrics_log_interval_s=self.config.metrics_log_interval_s,
+        )
+        try:
+            serve_quic(self.pipeline, cfg, self._stop)
+        except KeyboardInterrupt:
+            print("stopping QUIC server")
+        finally:
+            self.stop()
 
     def _serve_tcp_forever(self) -> None:
         self._recv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

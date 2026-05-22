@@ -4,18 +4,24 @@ Distributed real-time vision-control loop, per `zb1.txt`. Three Python
 packages share an identical wire format and minimal shared utilities.
 
 ```
-┌──────────────┐    UDP video (JPEG)     ┌──────────────────┐
+┌──────────────┐  UDP / TCP / QUIC video  ┌──────────────────┐
 │  Client      │ ───────────────────────▶│  yolo-server     │
 │  (mac/win)   │                         │   receive thread │
 │  capture     │                         │   ↓ LatestSlot   │
 │  encode JPEG │                         │   inference loop │
-│  send UDP    │                         │     Detector     │
-│  recv ctl    │◀── UDP control packet ──│     ByteTracker  │
+│  send frame  │                         │     Detector     │
+│  recv ctl    │◀──── control packet ────│     ByteTracker  │
 │  watchdog    │                         │     Kalman       │
 │  apply / log │                         │     PID          │
 └──────────────┘                         │   send thread    │
                                          └──────────────────┘
 ```
+
+Transport: `service.protocol` (server) and `network.protocol` (client) pick
+between `udp`, `tcp`, and `quic`. QUIC fragments each video frame into
+unreliable DATAGRAMs (≤ `quic.max_datagram_size`), eliminating TCP HOL
+blocking without giving up congestion control. Control packets are small
+enough to ride a single DATAGRAM in any of the three modes.
 
 ## Wire format (common to all three packages)
 

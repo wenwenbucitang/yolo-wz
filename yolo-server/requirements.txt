@@ -1,3 +1,6 @@
 pillow>=10.0.0
 ultralytics>=8.4.0
 PyYAML>=6.0
+# Optional: QUIC transport. Required when service.protocol=quic.
+aioquic>=1.0.0
+cryptography>=42.0.0

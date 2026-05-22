@@ -10,6 +10,29 @@ from .protocol import ControlPacket, now_ns
 from .transport import TcpClient, UdpClient
 
 
+def _build_transport(args):
+    """Pick the right transport class. QUIC is loaded lazily so that aioquic
+    is not required by import of `app.main` (config-smoke tests run without it).
+    Falling back to TCP/UDP on a QUIC config error is intentionally disabled
+    so a misconfigured QUIC client fails loudly rather than spraying UDP at
+    the wrong port.
+    """
+    if args.protocol == "quic":
+        from .transport_quic import QuicClient
+
+        return QuicClient(
+            args.server,
+            args.video_port,
+            args.control_port,
+            server_name=args.quic_server_name or args.server,
+            ca_file=args.quic_ca_file,
+            insecure=bool(args.quic_insecure),
+            max_datagram_size=args.quic_max_datagram_size,
+        )
+    transport_cls = TcpClient if args.protocol == "tcp" else UdpClient
+    return transport_cls(args.server, args.video_port, args.control_port)
+
+
 CLIENT_METRICS = (
     "capture_to_send",
     "grab",
@@ -23,7 +46,14 @@ CLIENT_METRICS = (
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Mac vision-control client")
     parser.add_argument("--config", help="YAML config path; CLI values override it")
-    parser.add_argument("--protocol", choices=("udp", "tcp"))
+    parser.add_argument("--protocol", choices=("udp", "tcp", "quic"))
+    parser.add_argument("--quic-server-name", help="SNI / cert CN for QUIC TLS (default: --server)")
+    parser.add_argument("--quic-ca-file", help="PEM CA bundle to verify QUIC server cert")
+    parser.add_argument(
+        "--quic-insecure", action="store_true", default=None,
+        help="accept the QUIC server's self-signed cert without verification (loopback only)",
+    )
+    parser.add_argument("--quic-max-datagram-size", type=int, help="QUIC DATAGRAM size limit (default: 1200)")
     parser.add_argument("--server")
     parser.add_argument("--video-port", type=int)
     parser.add_argument("--control-port", type=int)
@@ -44,7 +74,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     config = load_yaml_config(raw.config)
     protocol = cfg_resolve(raw.protocol, config, "network.protocol", "udp")
-    if protocol not in ("udp", "tcp"):
+    if protocol not in ("udp", "tcp", "quic"):
         print(f"[config] network.protocol={protocol!r} is not implemented; using UDP")
         protocol = "udp"
     codec = cfg_get(config, "encode.codec", "jpeg")
@@ -76,6 +106,14 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         metrics_interval_s=float(
             cfg_resolve(raw.metrics_interval_s, config, "metrics.interval_s", 2.0)
         ),
+        quic_server_name=cfg_resolve(raw.quic_server_name, config, "quic.server_name", None),
+        quic_ca_file=cfg_resolve(raw.quic_ca_file, config, "quic.ca_file", None),
+        quic_insecure=bool(
+            cfg_resolve(raw.quic_insecure, config, "quic.insecure", False)
+        ),
+        quic_max_datagram_size=int(
+            cfg_resolve(raw.quic_max_datagram_size, config, "quic.max_datagram_size", 1100)
+        ),
     )
 
 
@@ -85,8 +123,7 @@ def main() -> None:
     args = build_effective_args(parse_args())
     roi = Roi(*args.roi) if args.roi else None
     capture = MacCapture(roi=roi, jpeg_quality=args.jpeg_quality)
-    transport_cls = TcpClient if args.protocol == "tcp" else UdpClient
-    transport = transport_cls(args.server, args.video_port, args.control_port)
+    transport = _build_transport(args)
     limits = ExecutorLimits(
         max_dx=args.max_dx,
         max_dy=args.max_dy,
