@@ -196,6 +196,10 @@ class _ClientSession:
         self.handshake_ok = False
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        # Diagnostic state — flipped once per session so logs don't spam.
+        self._first_frame_logged = False
+        self._first_control_logged = False
+        self._stale_drops_logged = 0
 
     def start(self) -> None:
         self._thread = threading.Thread(
@@ -238,6 +242,19 @@ class _ClientSession:
                 LOGGER.warning("drop malformed video frame %d: %s", frame_id, exc)
                 return
             recv_ns = now_ns()
+            # Diagnostic: first decoded frame is the strongest signal that the
+            # full reassembly path works; logging it once per session prevents
+            # spinning users from staring at a silent server console.
+            if not self._first_frame_logged:
+                self._first_frame_logged = True
+                wall_age_ms = (recv_ns - packet.timestamp_capture_ns) / 1e6
+                print(
+                    f"[quic] session {self.session_id}: first video frame received "
+                    f"(frame_id={frame_id}, payload={len(packet.payload)} B, "
+                    f"wall_age_ms={wall_age_ms:.1f} — diagnostic only, "
+                    f"includes any client/server clock skew; not used for staleness)",
+                    flush=True,
+                )
             self.slot.put(_PendingFrame(packet=packet, recv_ns=recv_ns))
 
     def _on_hello(self, body: bytes) -> None:
@@ -267,18 +284,58 @@ class _ClientSession:
         self.protocol._quic.send_datagram_frame(payload)
         self.protocol.transmit()
         self.handshake_ok = True
+        print(
+            f"[quic] session {self.session_id}: handshake_ok, client_id={hello.get('client_id')}",
+            flush=True,
+        )
 
     def _inference_loop(self) -> None:
         while not self._stop.is_set():
             pending = self.slot.get(timeout=0.25)
             if pending is None:
                 continue
-            age_ms = (now_ns() - pending.packet.timestamp_capture_ns) / 1_000_000.0
+            # Staleness is measured against the server's own monotonic clock
+            # at receive time, NOT against `packet.timestamp_capture_ns` (which
+            # is the client's wall clock and breaks under any cross-machine
+            # clock skew — extremely common inside Docker / cloud VMs that
+            # can't write the host clock). What we really want to detect is
+            # "the inference loop is backlogged and this frame is no longer
+            # the freshest one" — that's exactly server_now - server_recv.
+            age_ms = (now_ns() - pending.recv_ns) / 1_000_000.0
             if age_ms > self.runner.cfg.max_frame_age_ms:
                 self.runner.dropped_stale += 1
+                if self._stale_drops_logged == 0:
+                    print(
+                        f"[quic] session {self.session_id}: dropping frame as stale "
+                        f"(queue_age_ms={age_ms:.1f} > max_frame_age_ms={self.runner.cfg.max_frame_age_ms:.1f}). "
+                        f"This is the server's own queue wait — your inference path is too slow, not a clock-skew issue.",
+                        flush=True,
+                    )
+                self._stale_drops_logged += 1
                 continue
-            control = self.runner.pipeline.run(pending.packet, pending.recv_ns)
+            try:
+                control = self.runner.pipeline.run(pending.packet, pending.recv_ns)
+            except Exception as exc:  # noqa: BLE001 — keep the session alive
+                # Surface the exception so the user can see it; previously this
+                # would silently kill the inference thread and the connection
+                # would hang open forever with no controls coming back.
+                LOGGER.exception("pipeline.run failed for frame %d", pending.packet.frame_id)
+                print(
+                    f"[quic] session {self.session_id}: pipeline error on frame "
+                    f"{pending.packet.frame_id}: {type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+                continue
             payload = bytes([TAG_CONTROL]) + encode_control(control)
+            if not self._first_control_logged:
+                self._first_control_logged = True
+                print(
+                    f"[quic] session {self.session_id}: first control packet ready "
+                    f"(frame_id={pending.packet.frame_id}, mode={control.mode}, "
+                    f"target_type={control.target_type}, keypoint_valid={control.keypoint_valid}, "
+                    f"head_conf={control.head_confidence:.2f})",
+                    flush=True,
+                )
             # Schedule send on aioquic's loop thread.
             loop = self.protocol._loop  # type: ignore[attr-defined]
             if loop is None:

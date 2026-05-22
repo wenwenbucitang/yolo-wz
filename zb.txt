@@ -283,3 +283,14 @@ PID
 - 控制回路稳定性
 - P99时延
 
+
+
+启动命令：
+ mac：python3 -m app.main --config ../configs/client_mac.yaml --execute
+ server： python3 -m server.main --config ../configs/server.yaml --host 0.0.0.0 --video-port 6006
+
+server依赖下载：
+   python3 -m pip install -r requirements.txt
+   apt-get install -y libgl1 libglib2.0-0
+
+生成证书：python3 tools/generate_quic_cert.py --out-dir configs/certs --san 117.50.44.64

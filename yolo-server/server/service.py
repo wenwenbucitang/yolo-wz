@@ -219,7 +219,15 @@ class Service:
                 if frame is None:
                     continue
 
-                age_ms = (now_ns() - frame.packet.timestamp_capture_ns) / 1_000_000.0
+                # Staleness is measured against the server's own clock at receive
+                # time, NOT against the client's wall-clock capture timestamp.
+                # Mixing the two breaks the moment the two machines aren't NTP-
+                # synced (very common when the server runs in a Docker container
+                # that can't write to the host clock). The receive→inference gap
+                # is also the *semantically* correct thing to drop on: it tells
+                # us the inference loop fell behind, which is exactly when we
+                # want to skip an older frame in favor of a newer one.
+                age_ms = (now_ns() - frame.recv_ns) / 1_000_000.0
                 if age_ms > self.config.max_frame_age_ms:
                     self._dropped_stale += 1
                     continue
@@ -270,7 +278,10 @@ class Service:
             if frame is None:
                 continue
 
-            age_ms = (now_ns() - frame.packet.timestamp_capture_ns) / 1_000_000.0
+            # Skew-immune staleness: measure how long the frame sat on the
+            # server, not "wall-clock now minus client capture time". See the
+            # matching note in `_serve_tcp_forever` for the rationale.
+            age_ms = (now_ns() - frame.recv_ns) / 1_000_000.0
             if age_ms > self.config.max_frame_age_ms:
                 self._dropped_stale += 1
                 continue
