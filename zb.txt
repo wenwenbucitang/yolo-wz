@@ -286,6 +286,8 @@ PID
 
 
 客户端安装依赖：python -m pip install -r requirements.txt
+客户端安装依赖（国内）：python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+     或者清华大学镜像：python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 启动命令：
  mac：python3 -m app.main --config ../configs/client_mac.yaml --execute
