@@ -285,6 +285,8 @@ PID
 
 
 
+客户端安装依赖：python -m pip install -r requirements.txt
+
 启动命令：
  mac：python3 -m app.main --config ../configs/client_mac.yaml --execute
  server： python3 -m server.main --config ../configs/server.yaml --host 0.0.0.0 --video-port 6006
