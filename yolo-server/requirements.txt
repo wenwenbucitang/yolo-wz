@@ -4,3 +4,18 @@ PyYAML>=6.0
 # Optional: QUIC transport. Required when service.protocol=quic.
 aioquic>=1.0.0
 cryptography>=42.0.0
+
+# Optional: TensorRT acceleration path (Linux + NVIDIA GPU only).
+# These are only needed for the one-shot `tools/export_trt.py` build step
+# and to load the produced .engine at server startup. Skipping them means
+# the server still runs fine on the PyTorch (.pt) fallback path.
+#
+# The deployment target is RTX 5090 / sm_120, which requires TensorRT 10.7+
+# (earlier 10.x releases do not ship the Blackwell kernels). Older GPUs
+# also work with 10.7+, so this is a safe floor for everything we deploy on.
+#
+# The platform marker excludes macOS (no CUDA / no TensorRT wheels there);
+# CI / dev boxes without a GPU should leave them uninstalled.
+tensorrt>=10.7.0;  platform_system == "Linux" and platform_machine == "x86_64"
+onnx>=1.15.0;      platform_system == "Linux" and platform_machine == "x86_64"
+onnxslim>=0.1.34;  platform_system == "Linux" and platform_machine == "x86_64"

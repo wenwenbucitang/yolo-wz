@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -163,18 +164,24 @@ class UltralyticsPoseDetector(Detector):
         from ultralytics import YOLO  # type: ignore
 
         self.model = YOLO(model_path)
+        self.model_path = model_path
         self.target_class = target_class
         self.min_keypoint_conf = min_keypoint_conf
         self.head_indices = head_indices
         self.imgsz = int(imgsz)
 
+    def _predict(self, image):
+        """Hook point so the TRT subclass can request half-precision inference
+        without copy-pasting the entire detect body. PyTorch path stays in
+        whatever precision Ultralytics' default device selection picks.
+        """
+        return self.model.predict(image, verbose=False, imgsz=self.imgsz)
+
     def detect(self, packet: VideoPacket) -> list[PoseDetection]:
         from PIL import Image
 
         image = Image.open(BytesIO(packet.payload)).convert("RGB")
-        results = self.model.predict(
-            image, verbose=False, imgsz=self.imgsz
-        )
+        results = self._predict(image)
         detections: list[PoseDetection] = []
         det_idx = 0
         for result in results:
@@ -230,27 +237,257 @@ class UltralyticsPoseDetector(Detector):
         return detections
 
 
+class UltralyticsTrtDetector(UltralyticsPoseDetector):
+    """TensorRT engine-backed pose detector.
+
+    Ultralytics' `YOLO(path)` constructor dispatches `.engine` files to the
+    TensorRT runtime transparently; the prediction surface (boxes,
+    keypoints.xy, keypoints.conf) is identical to the `.pt` path. This
+    subclass exists so build_detector can pattern-match on detector type
+    in logs / fallback handling and so engine-specific construction errors
+    surface separately from torch-checkpoint errors.
+
+    Acceptance: PoseDetection fields and `select_head`-driven head_x/head_y
+    selection are inherited unchanged from `UltralyticsPoseDetector` — the
+    head keypoint contract is the single control target downstream and must
+    not regress to bbox center.
+    """
+
+    def __init__(
+        self,
+        engine_path: str,
+        target_class: Optional[int] = None,
+        min_keypoint_conf: float = 0.35,
+        head_indices: tuple[int, ...] = COCO_HEAD_KEYPOINTS,
+        imgsz: int = 640,
+    ) -> None:
+        super().__init__(
+            model_path=engine_path,
+            target_class=target_class,
+            min_keypoint_conf=min_keypoint_conf,
+            head_indices=head_indices,
+            imgsz=imgsz,
+        )
+        self.engine_path = engine_path
+
+    def _predict(self, image):
+        """Engines are built FP16 by default (see tools/export_trt.py), so make
+        the request explicit: ``half=True`` keeps Ultralytics from silently
+        casting the input to FP32 and forcing a TRT shape rebuild.
+        """
+        return self.model.predict(
+            image, verbose=False, imgsz=self.imgsz, half=True
+        )
+
+
+class _FallbackDetector(Detector):
+    """Wraps a primary detector; swaps to a fallback factory result on the
+    first detect() failure (and on any later failure of the new primary).
+
+    Used at every level of the runtime chain so a single bad weight,
+    engine, or runtime exception cannot bring the frame loop down:
+
+      * engine primary, factory -> safe-wrapped PyTorch fallback (which is
+        itself a _FallbackDetector around the .pt detector, with NullDetector
+        as its terminal fallback).
+      * direct PyTorch primary, factory -> NullDetector.
+
+    Construction failures of the *primary* are handled in build_detector
+    (we just never construct this wrapper in that case). Construction
+    failures of the *fallback* are caught here and degraded to NullDetector
+    so the wrapper itself never raises out of detect().
+    """
+
+    def __init__(self, primary: Detector, fallback_factory, label: str) -> None:
+        self._primary: Optional[Detector] = primary
+        self._fallback: Optional[Detector] = None
+        self._fallback_factory = fallback_factory
+        self._label = label
+
+    def detect(self, packet: VideoPacket) -> list[PoseDetection]:
+        if self._primary is not None:
+            try:
+                return self._primary.detect(packet)
+            except Exception as exc:  # noqa: BLE001 — keep the pipeline alive
+                print(
+                    f"[detector] {self._label} detect failed ({exc!r}); "
+                    "permanently falling back to next detector"
+                )
+                self._primary = None
+                try:
+                    self._fallback = self._fallback_factory()
+                except Exception as fb_exc:  # noqa: BLE001
+                    print(
+                        f"[detector] fallback detector construction failed ({fb_exc!r}); "
+                        "using NullDetector"
+                    )
+                    self._fallback = NullDetector()
+        assert self._fallback is not None
+        try:
+            return self._fallback.detect(packet)
+        except Exception as exc:  # noqa: BLE001
+            # The fallback itself blew up (extremely rare — would mean the
+            # .pt detector also crashes mid-stream after being chosen). Drop
+            # to NullDetector permanently so the server keeps emitting frames.
+            print(
+                f"[detector] fallback {type(self._fallback).__name__} detect failed "
+                f"({exc!r}); switching to NullDetector"
+            )
+            self._fallback = NullDetector()
+            return self._fallback.detect(packet)
+
+
+# Back-compat alias retained briefly in case external tooling imported the
+# old internal name; safe to remove once nothing references it.
+_EngineFallbackDetector = _FallbackDetector
+
+
+def _engine_path_is_valid(engine_path: Optional[str]) -> bool:
+    """Cheap pre-flight: only accept a path that (a) ends in `.engine`,
+    (b) exists on disk, and (c) is non-empty.
+
+    The suffix check matters because Ultralytics would happily try to load
+    any path as a model — handing it a `.pt` typo or a stray `.bin` could
+    produce surprising failures deep inside the TRT loader instead of a
+    clean fallback. We deliberately do NOT load TensorRT here; actual
+    engine loading happens inside Ultralytics and is wrapped in try/except
+    below, so a corrupt-but-suffixed engine still falls back gracefully.
+    """
+    if not engine_path:
+        return False
+    if not engine_path.lower().endswith(".engine"):
+        return False
+    try:
+        if not os.path.isfile(engine_path):
+            return False
+        if os.path.getsize(engine_path) <= 0:
+            return False
+    except OSError:
+        return False
+    return True
+
+
 def build_detector(
     model_path: Optional[str],
     target_class: Optional[int],
     min_keypoint_conf: float = 0.35,
     head_indices: tuple[int, ...] = COCO_HEAD_KEYPOINTS,
     imgsz: int = 640,
+    engine_path: Optional[str] = None,
 ) -> Detector:
-    if not model_path:
-        print("no --model-path provided; using NullDetector (synthetic head) for transport testing")
+    """Pick the strongest available detector for this server.
+
+    Order of preference:
+      1. TensorRT engine (UltralyticsTrtDetector), wrapped so a bad/missing
+         engine or a first-frame runtime failure falls back to the .pt
+         detector or NullDetector instead of taking the server down.
+      2. PyTorch checkpoint (UltralyticsPoseDetector).
+      3. NullDetector — synthetic head suitable for transport/pipeline
+         smoke tests, no Ultralytics / weights required.
+
+    All three paths produce the same PoseDetection schema (incl. head_x /
+    head_y / keypoint_valid) so the rest of the pipeline is unchanged.
+    """
+
+    def _build_pt_raw() -> Optional[Detector]:
+        if not model_path:
+            return None
+        try:
+            return UltralyticsPoseDetector(
+                model_path=model_path,
+                target_class=target_class,
+                min_keypoint_conf=min_keypoint_conf,
+                head_indices=head_indices,
+                imgsz=imgsz,
+            )
+        except ImportError as exc:
+            print(f"[detector] ultralytics not available ({exc}); cannot load PyTorch weights")
+        except FileNotFoundError as exc:
+            print(f"[detector] pose weight not found ({exc})")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[detector] failed to construct PyTorch detector ({exc!r})")
+        return None
+
+    def _build_null() -> Detector:
         return NullDetector(min_keypoint_conf=min_keypoint_conf)
-    try:
-        return UltralyticsPoseDetector(
-            model_path=model_path,
-            target_class=target_class,
-            min_keypoint_conf=min_keypoint_conf,
-            head_indices=head_indices,
-            imgsz=imgsz,
+
+    def _build_safe_pt() -> Optional[Detector]:
+        """Build the PyTorch detector wrapped with a NullDetector fallback so
+        detect()-time exceptions cannot reach the frame loop. Returns None
+        only when the .pt detector cannot even be *constructed*; in that
+        case the caller picks NullDetector directly.
+        """
+        pt = _build_pt_raw()
+        if pt is None:
+            return None
+        return _FallbackDetector(
+            primary=pt,
+            fallback_factory=_build_null,
+            label=f"PyTorch detector {model_path}",
         )
-    except ImportError as exc:
-        print(f"ultralytics not available ({exc}); falling back to NullDetector")
-        return NullDetector(min_keypoint_conf=min_keypoint_conf)
-    except FileNotFoundError as exc:
-        print(f"pose weight not found ({exc}); falling back to NullDetector")
-        return NullDetector(min_keypoint_conf=min_keypoint_conf)
+
+    def _engine_fallback_factory() -> Detector:
+        """Lazily produce the engine's fallback: either a safe-wrapped PT
+        detector (preferred), or NullDetector. Logging here makes it clear
+        what backend the server is actually running on after the swap.
+        """
+        safe_pt = _build_safe_pt()
+        if safe_pt is not None:
+            print(f"[detector] using PyTorch pose weights as fallback: {model_path}")
+            return safe_pt
+        print("[detector] falling back to NullDetector (synthetic head)")
+        return _build_null()
+
+    # 1) TensorRT engine path.
+    if _engine_path_is_valid(engine_path):
+        try:
+            trt = UltralyticsTrtDetector(
+                engine_path=engine_path,  # type: ignore[arg-type]
+                target_class=target_class,
+                min_keypoint_conf=min_keypoint_conf,
+                head_indices=head_indices,
+                imgsz=imgsz,
+            )
+            print(f"[detector] using TensorRT engine: {engine_path} (FP16)")
+            return _FallbackDetector(
+                primary=trt,
+                fallback_factory=_engine_fallback_factory,
+                label=f"TensorRT engine {engine_path}",
+            )
+        except ImportError as exc:
+            print(
+                f"[detector] ultralytics not available for engine load ({exc}); "
+                "falling back to PyTorch / NullDetector"
+            )
+        except FileNotFoundError as exc:
+            print(
+                f"[detector] engine file unreadable ({exc}); "
+                "falling back to PyTorch / NullDetector"
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[detector] engine construction failed ({exc!r}); "
+                "falling back to PyTorch / NullDetector"
+            )
+    elif engine_path:
+        # User asked for an engine but the file is missing/empty. Surface
+        # that explicitly so they know fallback kicked in.
+        print(
+            f"[detector] engine_path not usable ({engine_path!r}); "
+            "falling back to PyTorch / NullDetector"
+        )
+
+    # 2) PyTorch path — also wrapped so runtime detect() failures fall back
+    # to NullDetector rather than crashing the server.
+    if not model_path:
+        print("[detector] no model_path; using NullDetector (synthetic head) for transport testing")
+        return _build_null()
+
+    safe_pt = _build_safe_pt()
+    if safe_pt is not None:
+        print(f"[detector] using PyTorch pose weights: {model_path}")
+        return safe_pt
+
+    # 3) Final fallback.
+    print("[detector] falling back to NullDetector (synthetic head)")
+    return _build_null()

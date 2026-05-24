@@ -25,10 +25,13 @@ quic:
 model:
   task: pose                              # 'pose' = YOLO26-pose head targeting
   name: yolo26s-pose
-  model_path: ./model/yolo26s-pose.pt     # Ultralytics pose weights (PyTorch, present in repo)
-  engine_path: ./weights/yolo26s_pose_fp16.engine  # TensorRT — Stage 3, not yet honored
-  input_size: [640, 640]
-  precision: fp16
+  # Paths are resolved relative to *this* YAML file's directory (so `configs/`),
+  # not the cwd of `python3 -m server.main`. Use `../yolo-server/...` to point
+  # back into the server tree from configs/.
+  model_path: ../yolo-server/model/yolo26s-pose.pt       # PyTorch fallback (committed)
+  engine_path: ../yolo-server/model/yolo26s-pose.engine  # TensorRT FP16 engine — preferred when present, NOT committed
+  input_size: [640, 640]                  # Fixed shape, also used as engine imgsz
+  precision: fp16                         # Engine is built half=true by default (see tools/export_trt.py)
   batch_size: 1
   target_class: 0                         # COCO 'person'
 

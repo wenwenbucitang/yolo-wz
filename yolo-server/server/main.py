@@ -61,6 +61,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--video-port", type=int)
     parser.add_argument("--control-port", type=int)
     parser.add_argument("--model-path", help="Ultralytics YOLO26-pose weight path (default: yolo26s-pose.pt)")
+    parser.add_argument(
+        "--engine-path",
+        help="Optional TensorRT FP16 .engine path; preferred over --model-path when present and valid",
+    )
     parser.add_argument("--target-class", type=int, help="optional YOLO26 class id to track")
     parser.add_argument("--kp", type=float)
     parser.add_argument("--kd", type=float)
@@ -94,8 +98,6 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     model_task = cfg_get(config, "model.task")
     if model_task not in (None, "pose"):
         print(f"[config] model.task={model_task!r} not implemented; pose pipeline is the only Stage-2 mode")
-    if cfg_get(config, "model.engine_path") is not None:
-        print("[config] TensorRT engine_path is a Stage-3 placeholder; using model_path/NullDetector")
     kalman_target = cfg_get(config, "kalman.target_point", "head")
     if kalman_target not in (None, "head"):
         print(f"[config] kalman.target_point={kalman_target!r} not implemented; using head")
@@ -116,7 +118,12 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         host=cfg_resolve(raw.host, config, "service.host", "0.0.0.0"),
         video_port=int(cfg_resolve(raw.video_port, config, "service.video_port", 5000)),
         control_port=int(cfg_resolve(raw.control_port, config, "service.control_port", 5001)),
-        model_path=cfg_resolve(raw.model_path, config, "model.model_path", None),
+        model_path=_resolve_path(
+            cfg_resolve(raw.model_path, config, "model.model_path", None), raw.config
+        ),
+        engine_path=_resolve_path(
+            cfg_resolve(raw.engine_path, config, "model.engine_path", None), raw.config
+        ),
         target_class=cfg_resolve(raw.target_class, config, "model.target_class", None),
         head_keypoints=tuple(cfg_get(config, "pose.head_keypoints", list(COCO_HEAD_KEYPOINTS))),
         min_keypoint_conf=float(
@@ -203,6 +210,7 @@ def main() -> None:
         min_keypoint_conf=args.min_keypoint_conf,
         head_indices=tuple(int(i) for i in args.head_keypoints),
         imgsz=args.imgsz,
+        engine_path=args.engine_path,
     )
     tracker = build_tracker(
         args.tracker_type,

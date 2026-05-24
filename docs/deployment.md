@@ -33,6 +33,8 @@ python3 -m server.main --config ../configs/server.yaml --video-port 25200 --cont
 
 Without `model.model_path`, the server uses `NullDetector` so local UDP loopback tests can run without Ultralytics or a model file.
 
+When `model.engine_path` points to a valid `.engine` file, the server prefers TensorRT and falls back to the PyTorch weights automatically — see [TensorRT Acceleration](#tensorrt-acceleration) below.
+
 ## Run Clients
 
 Windows:
@@ -126,6 +128,76 @@ Most relevant settings, server and client:
 
 Transport selection is explicit. `protocol: quic` requires aioquic + the cert/key block; missing pieces raise on startup rather than silently downgrading to TCP or UDP. Old TCP and UDP paths keep working when `protocol: tcp` / `protocol: udp` is set — they are the same code paths as before and are unaffected by the QUIC additions.
 
+## TensorRT Acceleration
+
+The server can optionally run YOLO26-pose on a TensorRT FP16 engine instead of the eager PyTorch path. Startup picks the strongest available backend automatically:
+
+1. `model.engine_path` — if the file exists and loads, the server uses `UltralyticsTrtDetector` (FP16). You'll see `[detector] using TensorRT engine: <path> (FP16)` in the startup log.
+2. `model.model_path` — PyTorch `.pt` fallback if the engine is missing, mismatched, or fails its first frame.
+3. `NullDetector` — synthetic head fallback so transport/loopback tests still work without weights.
+
+The fallback chain is wired so a bad or stale `.engine` cannot bring the server down: engine construction errors and first-frame runtime errors both swap permanently to the `.pt` detector (or `NullDetector` if `.pt` is also missing) and the server keeps serving frames.
+
+### Build the engine (target GPU only)
+
+`.engine` files are GPU-/driver-/TRT-version-specific — they must be built on the GPU that will run them. Don't commit the `.engine` to git.
+
+```bash
+pip install -r yolo-server/requirements.txt   # pulls tensorrt + onnx + onnxslim on Linux/x86_64
+python3 tools/export_trt.py
+# Equivalent explicit form:
+python3 tools/export_trt.py \
+  --pt yolo-server/model/yolo26s-pose.pt \
+  --out yolo-server/model/yolo26s-pose.engine \
+  --imgsz 640 --workspace 4
+```
+
+Expect roughly 2–5 minutes of build time the first time (TensorRT autotunes kernels). `--no-half` builds an FP32 engine if you need to bisect a numerical difference. The exporter creates `yolo-server/model/` if it's not already there and prints the final `.engine` path.
+
+### Run the server with TRT
+
+No new CLI is required once the `.engine` exists in the path `model.engine_path` points at:
+
+```bash
+cd yolo-server
+python3 -m server.main --config ../configs/server.yaml
+```
+
+CLI override is available for ad-hoc benchmarking:
+
+```bash
+python3 -m server.main --config ../configs/server.yaml \
+  --engine-path ../yolo-server/model/yolo26s-pose.engine
+```
+
+Expected startup line on success:
+
+```
+[detector] using TensorRT engine: /…/yolo-server/model/yolo26s-pose.engine (FP16)
+```
+
+If you instead see one of:
+
+```
+[detector] engine_path not usable (...); falling back to PyTorch / NullDetector
+[detector] engine construction failed (...); falling back to PyTorch / NullDetector
+[detector] <engine> detect failed (...); permanently falling back to next detector
+```
+
+…the server is running on the `.pt` fallback. Re-export the engine on the target GPU (or delete the stale `.engine`) and restart. There is no client-side change in either case — the control protocol is identical.
+
+### Expected latency
+
+The deployment target is **RTX 5090 / TensorRT FP16**. On that class of hardware, with YOLO26s-pose at 640×640, expect roughly:
+
+| Metric (periodic `[metrics]` line) | TensorRT FP16 (target) | PyTorch `.pt` (fallback) |
+|------------------------------------|------------------------|---------------------------|
+| `infer` p50                        | ~2–4 ms                | ~10–15 ms                 |
+| `pose_infer_ms` p50                | ~2–4 ms                | ~10–15 ms                 |
+| `server_total` p50                 | ~10 ms                 | ~20 ms                    |
+
+These are hardware-dependent: lower-tier GPUs (A4000, 4060, A100 etc.) trade off accordingly, and CPU-only boxes will not run the engine at all — the server stays on the PT fallback there. Verify on your own hardware by comparing the `infer` p50/p95 in the periodic `[metrics]` log line before and after exporting the engine.
+
 ## Stage 3/4 Gaps
 
 These fields are documented placeholders, not active implementations yet:
@@ -134,7 +206,6 @@ These fields are documented placeholders, not active implementations yet:
   ByteTrack-style two-stage IoU tracker, but it intentionally does not add a
   separate per-track Kalman model because downstream head tracking already
   owns Kalman smoothing.
-- TensorRT export/runtime. `model.engine_path`, FP16, ONNX, and `trtexec` benchmarking are not wired.
 - Windows NVENC and Mac VideoToolbox encoding. Clients still encode JPEG with Pillow.
 - Server NVDEC and GPU-side postprocess/NMS.
 - Native Mac ScreenCaptureKit capture. The Mac MVP still uses Pillow ImageGrab when capture is actually run.
