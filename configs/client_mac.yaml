@@ -19,14 +19,14 @@ encode:
 
 network:
   protocol: quic             # quic | tcp | udp. QUIC is the default; requires the `quic:` block below.
-  server_ip: 117.50.44.64
+  server_ip: 117.50.213.46
   video_port: 6006           # override with the public mapped port from AutoDL
   control_port: 6006         # ignored in TCP/QUIC mode; controls return on same connection
 
 # QUIC client settings — honored only when network.protocol == "quic".
 quic:
   ca_file: certs/server.pem      # 相对 YAML 目录，跟 server 同一套规则
-  server_name: 117.50.44.64      # 必须和证书的 SAN 一致
+  server_name: 117.50.213.46      # 必须和证书的 SAN 一致
   insecure: false
   max_datagram_size: 1100
 

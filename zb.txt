@@ -284,6 +284,11 @@ PID
 - P99时延
 
 
+环境安装unzip：
+apt update
+apt install -y unzip
+unzip yolo.zip
+
 
 版本1:
 客户端安装依赖：python -m pip install -r requirements.txt
@@ -298,7 +303,7 @@ server依赖下载：
    python3 -m pip install -r requirements.txt
    apt-get install -y libgl1 libglib2.0-0
 
-生成证书：python3 tools/generate_quic_cert.py --out-dir configs/certs --san 117.50.44.64
+生成证书：python3 tools/generate_quic_cert.py --out-dir configs/certs --san 117.50.213.46
 
 
 
@@ -306,4 +311,5 @@ server依赖下载：
 pip install tensorrt
 pip install onnx onnxslim -i https://pypi.tuna.tsinghua.edu.cn/simple
 
-注意：python3 tools/export_trt.py --pt yolo-server/model/yolo26s-pose.pt --out yolo-server/model/yolo26s-pose.engine --imgsz 640，重启后必须看到 [detector] using TensorRT engine: ... (FP16)，否则就是 fallback，没有真正加速
+注意：python3 tools/export_trt.py --pt yolo-server/model/yolo26s-pose.pt --out yolo-server/model/yolo26s-pose.engine --imgsz 640
+     ，重启后必须看到 [detector] using TensorRT engine: ... (FP16)，否则就是 fallback，没有真正加速
