@@ -40,7 +40,14 @@ pose:
   preferred_keypoints: [0, 1, 2]          # nose + eyes (Stage-3 fallback ordering)
   min_keypoint_conf: 0.35
   min_head_conf: 0.35
-  lost_after_frames: 10                   # frames with NO head before mode=lost
+  # 30 frames @60FPS = 500ms tolerance to brief occlusion / head-turn before
+  # the server flips to mode=lost. Was 10 (167ms) — too tight: any normal
+  # arm-wave or quick head-turn would briefly drop keypoints and trigger
+  # `[stop] valid=false` on the client, manifesting as cursor stutter.
+  # Safe to widen because the client-side `max_predict_age_ms=40ms` is the
+  # actual hard upper bound on coasting; the server's lost window controls
+  # only when it gives up labeling the target, not how far the cursor drifts.
+  lost_after_frames: 30
   # Instant-lock tuning: a small window for filter_reject_reset_after bounds
   # how long the server keeps emitting a prediction after a run of bad keypoints
   # — at 60 FPS, 3 frames ≈ 50ms. max_target_speed_px_per_s widens the
