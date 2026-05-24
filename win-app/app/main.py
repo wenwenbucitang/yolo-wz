@@ -54,9 +54,11 @@ class RunConfig:
     jpeg_quality: int = 72
     roi: Optional[tuple[int, int, int, int]] = None
     execute: bool = False
-    max_dx: float = 20.0
-    max_dy: float = 20.0
-    max_rate: float = 4000.0
+    max_dx: float = 64.0
+    max_dy: float = 64.0
+    max_rate: float = 9000.0
+    max_accel: float = 120000.0
+    follow_time_s: float = 0.035
     deadzone_px: float = 1.0
     watchdog_ms: float = 100.0
     max_control_age_ms: float = 120.0
@@ -93,6 +95,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-dx", type=float)
     parser.add_argument("--max-dy", type=float)
     parser.add_argument("--max-rate", type=float, help="px/s rate limit")
+    parser.add_argument("--max-accel", type=float, help="px/s^2 acceleration limit")
+    parser.add_argument("--follow-time-ms", type=float, help="cursor follow time constant")
     parser.add_argument("--watchdog-ms", type=float)
     parser.add_argument("--max-control-age-ms", type=float)
     parser.add_argument("--metrics-interval-s", type=float)
@@ -136,9 +140,15 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
         jpeg_quality=int(cfg_resolve(raw.jpeg_quality, config, "encode.jpeg_quality", 72)),
         roi=roi,
         execute=bool(raw.execute if raw.execute is not None else execute_from_config),
-        max_dx=float(cfg_resolve(raw.max_dx, config, "executor.max_dx", 20.0)),
-        max_dy=float(cfg_resolve(raw.max_dy, config, "executor.max_dy", 20.0)),
-        max_rate=float(cfg_resolve(raw.max_rate, config, "executor.max_rate_px_per_s", 4000.0)),
+        max_dx=float(cfg_resolve(raw.max_dx, config, "executor.max_dx", 64.0)),
+        max_dy=float(cfg_resolve(raw.max_dy, config, "executor.max_dy", 64.0)),
+        max_rate=float(cfg_resolve(raw.max_rate, config, "executor.max_rate_px_per_s", 9000.0)),
+        max_accel=float(
+            cfg_resolve(raw.max_accel, config, "executor.max_accel_px_per_s2", 120000.0)
+        ),
+        follow_time_s=float(
+            cfg_resolve(raw.follow_time_ms, config, "executor.follow_time_ms", 35.0)
+        ) / 1000.0,
         deadzone_px=float(cfg_get(config, "executor.deadzone_px", 1.0)),
         watchdog_ms=float(cfg_resolve(raw.watchdog_ms, config, "executor.watchdog_ms", 100.0)),
         max_control_age_ms=float(
@@ -198,6 +208,8 @@ def run(
         max_dx=cfg.max_dx,
         max_dy=cfg.max_dy,
         max_rate_px_per_s=cfg.max_rate,
+        max_accel_px_per_s2=cfg.max_accel,
+        follow_time_s=cfg.follow_time_s,
         deadzone_px=cfg.deadzone_px,
     )
     executor = WindowsSendInputExecutor(limits) if cfg.execute else DryRunExecutor()

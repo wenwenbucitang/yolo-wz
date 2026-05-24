@@ -10,11 +10,18 @@ from .head_selector import HeadPoint
 @dataclass(slots=True)
 class KeypointFilterConfig:
     min_head_conf: float = 0.35
-    # Reject a new head measurement if it jumped more than `max_jump_px`
-    # from the last accepted one within `max_jump_window_s`. Pure outlier
-    # rejection — Kalman still handles smoothing. 0/inf disables.
+    # Reject a new head measurement only when it jumps further than the
+    # *larger* of a small constant outlier guard (`max_jump_px`) and the
+    # distance a target could plausibly cover at `max_target_speed_px_per_s`
+    # within the inter-frame dt. Adaptive scaling keeps the gate stable at
+    # 60+ FPS (small dt → guard dominates) and lets legitimate fast motion
+    # through at lower FPS / post-occlusion (large dt → speed*dt dominates).
+    # Kalman still smooths whatever is accepted. 0/inf on either bound
+    # disables that side; the dt window check (max_jump_window_s) still
+    # short-circuits the gate entirely on long gaps so recovery isn't poisoned.
     max_jump_px: float = 200.0
     max_jump_window_s: float = 0.1
+    max_target_speed_px_per_s: float = 12000.0
 
 
 class KeypointFilter:
@@ -51,7 +58,14 @@ class KeypointFilter:
             dt = ts_s - self._last_ts_s
             if 0.0 <= dt <= self.config.max_jump_window_s and self.config.max_jump_px > 0.0:
                 dist = math.hypot(head.x - self._last_x, head.y - self._last_y)
-                if dist > self.config.max_jump_px:
+                # max(): small dt → constant guard rejects single-frame jitter,
+                # large dt → speed*dt admits legitimate fast pans / 30→60 FPS
+                # transitions without poisoning the filter.
+                allowed = max(
+                    self.config.max_jump_px,
+                    max(0.0, self.config.max_target_speed_px_per_s) * dt,
+                )
+                if dist > allowed:
                     self._jumps += 1
                     return False
         self._last_x = head.x

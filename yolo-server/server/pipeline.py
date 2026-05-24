@@ -126,6 +126,11 @@ class InferencePipeline:
         head_y = 0.0
         head_conf = 0.0
         keypoint_valid = False
+        prediction_valid = False
+        predicted_x = 0.0
+        predicted_y = 0.0
+        predicted_vx = 0.0
+        predicted_vy = 0.0
 
         if target is None or not target.keypoint_valid:
             # No usable head this frame → step toward lost; Kalman keeps
@@ -180,20 +185,30 @@ class InferencePipeline:
             if keypoint_valid:
                 self._last_head_xy = (head_x, head_y)
 
-        # Unified mode + PID dispatch — applies to both branches above.
+        # Unified mode + PID dispatch — applies to both branches above. The
+        # prediction payload is the control surface during brief keypoint loss:
+        # clients can keep moving toward the Kalman state without pretending it
+        # is a measured head.
+        ahead = self.estimator.predict_ahead(self.config.latency_compensation_ms / 1000.0)
+        if self.estimator.has_state and self._consecutive_lost < self.config.lost_after_frames:
+            prediction_valid = True
+            predicted_x = ahead.x
+            predicted_y = ahead.y
+            predicted_vx = ahead.vx
+            predicted_vy = ahead.vy
+
         if self._consecutive_lost >= self.config.lost_after_frames:
             self.controller.reset()
             mode = "lost"
             pid_step = PidStep(0.0, 0.0, 0.0, 0.0)
         else:
-            ahead = self.estimator.predict_ahead(self.config.latency_compensation_ms / 1000.0)
-            if ahead.x == 0.0 and ahead.y == 0.0:
+            if prediction_valid:
+                pid_step = self.controller.step(ahead.x, ahead.y, aim_x, aim_y)
+            else:
                 # No prior Kalman state — emit zero step instead of pulling
                 # the cursor toward ROI origin.
                 pid_step = PidStep(0.0, 0.0, 0.0, 0.0)
-            else:
-                pid_step = self.controller.step(ahead.x, ahead.y, aim_x, aim_y)
-            mode = "track" if target is not None else "lost"
+            mode = "track" if target is not None or prediction_valid else "lost"
 
         control_end = now_ns()
         send_ns = control_end
@@ -234,6 +249,11 @@ class InferencePipeline:
             head_y=head_y,
             head_confidence=head_conf,
             keypoint_valid=keypoint_valid,
+            prediction_valid=prediction_valid,
+            predicted_x=predicted_x,
+            predicted_y=predicted_y,
+            predicted_vx=predicted_vx,
+            predicted_vy=predicted_vy,
         )
 
     def _select_target(self, tracks: list[Track]) -> Optional[Track]:

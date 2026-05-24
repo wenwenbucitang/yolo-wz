@@ -82,6 +82,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-dx", type=float)
     parser.add_argument("--max-dy", type=float)
     parser.add_argument("--max-rate", type=float, help="px/s rate limit")
+    parser.add_argument("--max-accel", type=float, help="px/s^2 acceleration limit")
+    parser.add_argument("--follow-time-ms", type=float, help="cursor follow time constant")
     parser.add_argument("--watchdog-ms", type=float)
     parser.add_argument("--max-control-age-ms", type=float)
     parser.add_argument("--metrics-interval-s", type=float)
@@ -112,9 +114,15 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         jpeg_quality=int(cfg_resolve(raw.jpeg_quality, config, "encode.jpeg_quality", 72)),
         roi=cfg_resolve(raw.roi, config, "capture.roi", None),
         execute=bool(False if raw.no_execute else raw.execute if raw.execute is not None else execute_from_config),
-        max_dx=float(cfg_resolve(raw.max_dx, config, "executor.max_dx", 20.0)),
-        max_dy=float(cfg_resolve(raw.max_dy, config, "executor.max_dy", 20.0)),
-        max_rate=float(cfg_resolve(raw.max_rate, config, "executor.max_rate_px_per_s", 4000.0)),
+        max_dx=float(cfg_resolve(raw.max_dx, config, "executor.max_dx", 64.0)),
+        max_dy=float(cfg_resolve(raw.max_dy, config, "executor.max_dy", 64.0)),
+        max_rate=float(cfg_resolve(raw.max_rate, config, "executor.max_rate_px_per_s", 9000.0)),
+        max_accel=float(
+            cfg_resolve(raw.max_accel, config, "executor.max_accel_px_per_s2", 120000.0)
+        ),
+        follow_time_s=float(
+            cfg_resolve(raw.follow_time_ms, config, "executor.follow_time_ms", 35.0)
+        ) / 1000.0,
         deadzone_px=float(cfg_get(config, "executor.deadzone_px", 1.0)),
         watchdog_ms=float(cfg_resolve(raw.watchdog_ms, config, "executor.watchdog_ms", 100.0)),
         max_control_age_ms=float(
@@ -147,6 +155,8 @@ def main() -> None:
         max_dx=args.max_dx,
         max_dy=args.max_dy,
         max_rate_px_per_s=args.max_rate,
+        max_accel_px_per_s2=args.max_accel,
+        follow_time_s=args.follow_time_s,
         deadzone_px=args.deadzone_px,
     )
     executor = QuartzExecutor(limits) if args.execute else DryRunExecutor()

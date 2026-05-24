@@ -85,6 +85,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--metrics-interval-s", type=float)
     parser.add_argument("--min-keypoint-conf", type=float)
     parser.add_argument("--min-head-conf", type=float)
+    parser.add_argument("--max-target-speed", type=float, help="head jump gate speed allowance in px/s")
     parser.add_argument("--lost-after-frames", type=int)
     return parser.parse_args(argv)
 
@@ -137,6 +138,9 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         ),
         filter_reject_reset_after=int(
             cfg_get(config, "pose.filter_reject_reset_after", 30)
+        ),
+        max_target_speed_px_per_s=float(
+            cfg_resolve(raw.max_target_speed, config, "pose.max_target_speed_px_per_s", 12000.0)
         ),
         imgsz=_resolve_imgsz(cfg_get(config, "model.input_size", 640)),
         kp_x=float(kp),
@@ -257,7 +261,10 @@ def main() -> None:
             filter_reject_reset_after=args.filter_reject_reset_after,
         ),
         keypoint_filter=KeypointFilter(
-            KeypointFilterConfig(min_head_conf=args.min_head_conf)
+            KeypointFilterConfig(
+                min_head_conf=args.min_head_conf,
+                max_target_speed_px_per_s=args.max_target_speed_px_per_s,
+            )
         ),
     )
     service = Service(

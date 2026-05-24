@@ -11,9 +11,11 @@ from .protocol import ControlPacket
 class ExecutorLimits:
     """Per doc §1.5 / §3.6: clamp, rate-limit, deadzone (all in display points)."""
 
-    max_dx: float = 20.0
-    max_dy: float = 20.0
-    max_rate_px_per_s: float = 4000.0
+    max_dx: float = 64.0
+    max_dy: float = 64.0
+    max_rate_px_per_s: float = 9000.0
+    max_accel_px_per_s2: float = 120000.0
+    follow_time_s: float = 0.035
     deadzone_px: float = 1.0
 
 
@@ -32,6 +34,14 @@ class AimContext:
     scale: float
 
 
+@dataclass(slots=True)
+class _MotionState:
+    velocity_x: float = 0.0
+    velocity_y: float = 0.0
+    last_apply_ts_s: float | None = None
+    target_id: int | None = None
+
+
 class DryRunExecutor:
     """Logs the control packet instead of touching the OS input layer."""
 
@@ -43,6 +53,7 @@ class DryRunExecutor:
             f"control frame={control.frame_id} mode={control.mode} "
             f"valid={control.valid} dx={control.dx:.2f} dy={control.dy:.2f} "
             f"head=({control.head_x:.1f},{control.head_y:.1f}) "
+            f"pred=({control.predicted_x:.1f},{control.predicted_y:.1f}) "
             f"latency={control.latency_estimate_ms:.1f}ms"
         )
 
@@ -70,7 +81,7 @@ class QuartzExecutor:
 
         self.quartz = Quartz
         self.limits = limits or ExecutorLimits()
-        self._last_apply_ts_s: float | None = None
+        self._motion = _MotionState()
         self._aim_ctx: Optional[AimContext] = None
 
     def set_aim_context(self, ctx: AimContext) -> None:
@@ -79,34 +90,25 @@ class QuartzExecutor:
     def apply(self, control: ControlPacket) -> None:
         if not control.valid or control.mode != "track":
             return
-        if not control.keypoint_valid:
-            return
         ctx = self._aim_ctx
         if ctx is None or ctx.scale <= 0:
             return
 
-        target_pt_x = (ctx.roi_x + control.head_x) / ctx.scale
-        target_pt_y = (ctx.roi_y + control.head_y) / ctx.scale
+        target = _resolve_target_point(control, ctx)
+        if target is None:
+            return
+        _sync_target_identity(self._motion, control)
+        target_pt_x, target_pt_y = target
 
         event = self.quartz.CGEventCreate(None)
         location = self.quartz.CGEventGetLocation(event)
         dx = target_pt_x - location.x
         dy = target_pt_y - location.y
 
-        dx = max(-self.limits.max_dx, min(self.limits.max_dx, dx))
-        dy = max(-self.limits.max_dy, min(self.limits.max_dy, dy))
-        if abs(dx) < self.limits.deadzone_px:
-            dx = 0.0
-        if abs(dy) < self.limits.deadzone_px:
-            dy = 0.0
-
         now = time.perf_counter()
-        if self._last_apply_ts_s is not None:
-            dt = max(1e-3, now - self._last_apply_ts_s)
-            cap = self.limits.max_rate_px_per_s * dt
-            dx = max(-cap, min(cap, dx))
-            dy = max(-cap, min(cap, dy))
-        self._last_apply_ts_s = now
+        dt = _motion_dt(self._motion, now)
+        dx, dy = _shape_step(dx, dy, dt, self.limits, self._motion)
+        self._motion.last_apply_ts_s = now
 
         if dx == 0.0 and dy == 0.0:
             return
@@ -120,4 +122,94 @@ class QuartzExecutor:
         self.quartz.CGEventPost(self.quartz.kCGHIDEventTap, move)
 
     def stop(self) -> None:
-        self._last_apply_ts_s = None
+        _reset_motion(self._motion)
+
+
+def _resolve_target_point(
+    control: ControlPacket,
+    ctx: AimContext,
+) -> Optional[tuple[float, float]]:
+    if control.prediction_valid:
+        target_x = control.predicted_x
+        target_y = control.predicted_y
+    elif control.keypoint_valid:
+        target_x = control.head_x
+        target_y = control.head_y
+    else:
+        return None
+    return ((ctx.roi_x + target_x) / ctx.scale, (ctx.roi_y + target_y) / ctx.scale)
+
+
+def _sync_target_identity(state: _MotionState, control: ControlPacket) -> None:
+    target_id = control.track_id if control.track_id > 0 else control.target_id
+    if state.target_id is not None and target_id != state.target_id:
+        _reset_motion(state)
+    state.target_id = target_id
+
+
+def _motion_dt(state: _MotionState, now_s: float) -> float:
+    if state.last_apply_ts_s is None:
+        return 1.0 / 60.0
+    return max(1e-3, min(0.05, now_s - state.last_apply_ts_s))
+
+
+def _shape_step(
+    error_x: float,
+    error_y: float,
+    dt_s: float,
+    limits: ExecutorLimits,
+    state: _MotionState,
+) -> tuple[float, float]:
+    error_x = 0.0 if abs(error_x) <= limits.deadzone_px else error_x
+    error_y = 0.0 if abs(error_y) <= limits.deadzone_px else error_y
+
+    step_x, state.velocity_x = _axis_step(
+        error_x, dt_s, state.velocity_x, limits.max_dx, limits
+    )
+    step_y, state.velocity_y = _axis_step(
+        error_y, dt_s, state.velocity_y, limits.max_dy, limits
+    )
+    return step_x, step_y
+
+
+def _axis_step(
+    error: float,
+    dt_s: float,
+    velocity: float,
+    burst_limit: float,
+    limits: ExecutorLimits,
+) -> tuple[float, float]:
+    if error == 0.0:
+        return 0.0, 0.0
+
+    follow_time = max(1e-3, limits.follow_time_s)
+    desired_velocity = _clamp(
+        error / follow_time,
+        -limits.max_rate_px_per_s,
+        limits.max_rate_px_per_s,
+    )
+    accel_cap = max(0.0, limits.max_accel_px_per_s2) * dt_s
+    velocity = _approach(velocity, desired_velocity, accel_cap)
+    step = _clamp(velocity * dt_s, -burst_limit, burst_limit)
+    if abs(step) > abs(error):
+        return error, 0.0
+    if dt_s > 0.0:
+        velocity = step / dt_s
+    return step, velocity
+
+
+def _reset_motion(state: _MotionState) -> None:
+    state.velocity_x = 0.0
+    state.velocity_y = 0.0
+    state.last_apply_ts_s = None
+    state.target_id = None
+
+
+def _approach(value: float, target: float, max_delta: float) -> float:
+    if value < target:
+        return min(value + max_delta, target)
+    return max(value - max_delta, target)
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))

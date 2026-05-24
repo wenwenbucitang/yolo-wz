@@ -55,6 +55,11 @@ class ControlPacket:
     head_y: float = 0.0
     head_confidence: float = 0.0
     keypoint_valid: bool = False
+    prediction_valid: bool = False
+    predicted_x: float = 0.0
+    predicted_y: float = 0.0
+    predicted_vx: float = 0.0
+    predicted_vy: float = 0.0
 
 
 def _pack(header: dict[str, Any], payload: bytes = b"") -> bytes:
@@ -140,6 +145,11 @@ def encode_control(packet: ControlPacket) -> bytes:
             "head_y": packet.head_y,
             "head_confidence": packet.head_confidence,
             "keypoint_valid": packet.keypoint_valid,
+            "prediction_valid": packet.prediction_valid,
+            "predicted_x": packet.predicted_x,
+            "predicted_y": packet.predicted_y,
+            "predicted_vx": packet.predicted_vx,
+            "predicted_vy": packet.predicted_vy,
         }
     )
 
@@ -169,4 +179,9 @@ def decode_control(data: bytes) -> ControlPacket:
         head_y=float(header.get("head_y", 0.0)),
         head_confidence=float(header.get("head_confidence", 0.0)),
         keypoint_valid=bool(header.get("keypoint_valid", False)),
+        prediction_valid=bool(header.get("prediction_valid", False)),
+        predicted_x=float(header.get("predicted_x", 0.0)),
+        predicted_y=float(header.get("predicted_y", 0.0)),
+        predicted_vx=float(header.get("predicted_vx", 0.0)),
+        predicted_vy=float(header.get("predicted_vy", 0.0)),
     )

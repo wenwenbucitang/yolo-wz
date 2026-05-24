@@ -275,6 +275,10 @@ class UltralyticsTrtDetector(UltralyticsPoseDetector):
         the request explicit: ``half=True`` keeps Ultralytics from silently
         casting the input to FP32 and forcing a TRT shape rebuild.
         """
+        # TODO(perf): if profiling shows H2D copies dominating, switch to
+        # pre-allocated pinned host + cudaMemcpyAsync on a persistent stream
+        # (Ultralytics swallows that today). Keep `imgsz` pinned to preserve
+        # the static-shape TRT context and Tensor Core FP16 path.
         return self.model.predict(
             image, verbose=False, imgsz=self.imgsz, half=True
         )

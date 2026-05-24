@@ -305,3 +305,5 @@ server依赖下载：
 版本2（接通 TensorRT）：
 pip install tensorrt
 pip install onnx onnxslim -i https://pypi.tuna.tsinghua.edu.cn/simple
+
+注意：python3 tools/export_trt.py --pt yolo-server/model/yolo26s-pose.pt --out yolo-server/model/yolo26s-pose.engine --imgsz 640，重启后必须看到 [detector] using TensorRT engine: ... (FP16)，否则就是 fallback，没有真正加速

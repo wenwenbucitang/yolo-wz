@@ -2,7 +2,7 @@
 
 Layout (top → bottom):
   - Server / port / protocol
-  - Speed knobs (fps, max_dx, max_dy, max_rate)
+  - Speed knobs (fps, max_dx, max_dy, max_rate, max_accel, follow_time)
   - Hotkey toggle + key entry
   - [Test connection] button + status label
   - [Start] [Stop] buttons
@@ -32,9 +32,11 @@ DEFAULTS = dict(
     video_port="44253",
     protocol="tcp",
     fps="60",
-    max_dx="300",
-    max_dy="300",
-    max_rate="6000",
+    max_dx="64",
+    max_dy="64",
+    max_rate="9000",
+    max_accel="120000",
+    follow_time_ms="35",
     hotkey_enabled=True,
     hotkey="right_mouse",
 )
@@ -56,6 +58,8 @@ class AimAssistApp:
         self.max_dx_var = tk.StringVar(value=DEFAULTS["max_dx"])
         self.max_dy_var = tk.StringVar(value=DEFAULTS["max_dy"])
         self.max_rate_var = tk.StringVar(value=DEFAULTS["max_rate"])
+        self.max_accel_var = tk.StringVar(value=DEFAULTS["max_accel"])
+        self.follow_time_ms_var = tk.StringVar(value=DEFAULTS["follow_time_ms"])
         self.hotkey_enabled_var = tk.BooleanVar(value=DEFAULTS["hotkey_enabled"])
         self.hotkey_key_var = tk.StringVar(value=DEFAULTS["hotkey"])
         self.status_var = tk.StringVar(value="idle")
@@ -110,6 +114,12 @@ class AimAssistApp:
 
         ttk.Label(spd, text="max-rate").grid(row=0, column=6, sticky="e", padx=6, pady=4)
         ttk.Entry(spd, textvariable=self.max_rate_var, width=8).grid(row=0, column=7, sticky="w", padx=6, pady=4)
+
+        ttk.Label(spd, text="max-accel").grid(row=1, column=0, sticky="e", padx=6, pady=4)
+        ttk.Entry(spd, textvariable=self.max_accel_var, width=8).grid(row=1, column=1, sticky="w", padx=6, pady=4)
+
+        ttk.Label(spd, text="follow-ms").grid(row=1, column=2, sticky="e", padx=6, pady=4)
+        ttk.Entry(spd, textvariable=self.follow_time_ms_var, width=8).grid(row=1, column=3, sticky="w", padx=6, pady=4)
 
         # --- Hotkey ---
         hk = ttk.LabelFrame(frm, text="Hold-to-aim")
@@ -235,6 +245,8 @@ class AimAssistApp:
             max_dx = float(self.max_dx_var.get())
             max_dy = float(self.max_dy_var.get())
             max_rate = float(self.max_rate_var.get())
+            max_accel = float(self.max_accel_var.get())
+            follow_time_ms = float(self.follow_time_ms_var.get())
         except ValueError as exc:
             raise ValueError(f"speed field not a number: {exc}") from exc
 
@@ -256,6 +268,8 @@ class AimAssistApp:
             max_dx=max_dx,
             max_dy=max_dy,
             max_rate=max_rate,
+            max_accel=max_accel,
+            follow_time_s=follow_time_ms / 1000.0,
             deadzone_px=1.0,
             watchdog_ms=100.0,
             max_control_age_ms=120.0,

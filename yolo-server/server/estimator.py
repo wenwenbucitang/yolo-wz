@@ -45,6 +45,10 @@ class KalmanEstimator2D:
         self._P = _eye4(1000.0)
         self._last_ts = None
 
+    @property
+    def has_state(self) -> bool:
+        return self._last_ts is not None
+
     def update(self, x_meas: float, y_meas: float, ts_s: float) -> Estimate:
         if self._last_ts is None:
             self._x = [x_meas, y_meas, 0.0, 0.0]
