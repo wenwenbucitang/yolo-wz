@@ -31,9 +31,22 @@ CLIENT_METRICS = (
     "capture_to_send",
     "grab",
     "encode",
+    # rtt is now(client) - capture(client): same clock, real end-to-end
+    # (capture → server → response back).
     "rtt",
-    "control_age",
-    "end_to_end",
+    # server_processing_ms = server_send - server_recv from ControlPacket.
+    # Both timestamps are the server's wall clock, so the subtraction is
+    # clock-skew-free; it mirrors the server's own `server_total` metric.
+    "server_processing_ms",
+    # network_rtt_ms = rtt - server_processing_ms = pure two-way network
+    # cost (capture→server send + server→client send), independent of
+    # how out-of-sync the two wall clocks are. This is the number to
+    # watch for "is the WAN slow right now".
+    "network_rtt_ms",
+    # Deliberately removed:
+    #   - "control_age": was now(client) - server_send(server), cross-clock
+    #     and dominated by NTP skew on a public-internet deployment.
+    #   - "end_to_end":  duplicated `rtt` exactly (same formula).
 )
 
 
@@ -320,20 +333,51 @@ def _why_stop(control: ControlPacket, now_ns_value: int, max_age_ms: float) -> O
         return f"mode=lost frame={control.frame_id}"
     if control.mode != "track":
         return f"mode={control.mode} frame={control.frame_id}"
-    if control.timestamp_server_send_ns:
-        age_ms = (now_ns_value - control.timestamp_server_send_ns) / 1_000_000.0
+    # Staleness must stay on the client wall clock. The previous formula
+    # `now - timestamp_server_send_ns` mixed client and server clocks; on a
+    # cross-public-internet link with two unsynchronised wall clocks (which
+    # is the default state) it would silently classify every packet as
+    # "stale" the moment the skew exceeded max_age_ms and freeze the cursor.
+    # `now - capture_ns` is the age of the underlying frame from the client's
+    # own point of view — it answers "how late is the cursor about to be
+    # corrected for what the camera saw?", which is the question max_age_ms
+    # is actually trying to bound.
+    if control.timestamp_capture_ns:
+        age_ms = (now_ns_value - control.timestamp_capture_ns) / 1_000_000.0
         if age_ms > max_age_ms:
             return f"stale age={age_ms:.1f}ms frame={control.frame_id}"
     return None
 
 
 def _record_rtt(metrics: MetricsRegistry, control: ControlPacket, now_ns_value: int) -> None:
-    if control.timestamp_capture_ns:
-        metrics.record_ns("end_to_end", control.timestamp_capture_ns, now_ns_value)
-    if control.timestamp_server_send_ns:
-        metrics.record_ns("control_age", control.timestamp_server_send_ns, now_ns_value)
-    if control.timestamp_server_recv_ns and control.timestamp_capture_ns:
-        metrics.record_ns("rtt", control.timestamp_capture_ns, now_ns_value)
+    """Publish round-trip metrics WITHOUT any cross-machine subtraction.
+
+    Three numbers come out of this:
+      * `rtt`                 = now(client) − capture_ns(client). Same clock,
+                                so it's the true end-to-end the user feels.
+      * `server_processing_ms`= server_send − server_recv, read straight from
+                                the control packet. Both timestamps are the
+                                server's wall clock, so it's clock-skew-free.
+      * `network_rtt_ms`      = rtt − server_processing. What's left after
+                                subtracting server-side work is pure WAN
+                                round-trip — the number that actually moves
+                                when the network gets slower or faster.
+    """
+    if not control.timestamp_capture_ns:
+        return
+    rtt_ns = now_ns_value - control.timestamp_capture_ns
+    if rtt_ns <= 0:
+        return
+    metrics.record_ns("rtt", 0, rtt_ns)
+
+    srv_proc_ns = control.timestamp_server_send_ns - control.timestamp_server_recv_ns
+    if srv_proc_ns < 0 or control.timestamp_server_send_ns == 0 or control.timestamp_server_recv_ns == 0:
+        return
+    metrics.record_ns("server_processing_ms", 0, srv_proc_ns)
+
+    net_rtt_ns = rtt_ns - srv_proc_ns
+    if net_rtt_ns > 0:
+        metrics.record_ns("network_rtt_ms", 0, net_rtt_ns)
 
 
 if __name__ == "__main__":

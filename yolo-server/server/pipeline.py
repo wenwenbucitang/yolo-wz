@@ -30,13 +30,21 @@ class PipelineConfig:
 
 
 METRIC_SPECS: tuple[StatSpec, ...] = (
-    StatSpec("uplink"),
+    # NOTE: we deliberately do NOT publish an "uplink" or "end_to_end_server"
+    # metric here. Both would compare `timestamp_capture_ns` /
+    # `timestamp_client_send_ns` (client wall clock) against this machine's
+    # wall clock, which on a cross-public-internet deployment can be off by
+    # hundreds of ms — the resulting numbers reflect NTP skew, not network
+    # behavior, and have repeatedly misled triage. Single-machine deltas
+    # below are all safe. `server_total` (recv→send on this clock) is the
+    # canonical "how long the server held the frame" measure; the client
+    # derives the same number from ControlPacket timestamps under the name
+    # `server_processing_ms` for symmetry on its dashboard.
     StatSpec("decode_to_recv"),
     StatSpec("infer"),
     StatSpec("track"),
     StatSpec("control"),
     StatSpec("server_total"),
-    StatSpec("end_to_end_server"),
     # Pose-specific (Stage-2):
     StatSpec("pose_infer_ms"),
     StatSpec("head_select_ms"),
@@ -232,13 +240,18 @@ class InferencePipeline:
         control_end = now_ns()
         send_ns = control_end
 
-        self.metrics.record_ns("uplink", packet.timestamp_client_send_ns or packet.timestamp_encode_ns, recv_ns)
+        # NOTE: all subtractions below stay on the SERVER clock (recv_ns ..
+        # send_ns and the in-between phase marks). We intentionally do not
+        # subtract `packet.timestamp_capture_ns` or `timestamp_client_send_ns`
+        # from any server-side timestamp — those live on the client wall clock
+        # and are useless without NTP sync. The client owns end-to-end RTT
+        # accounting and derives a network-only number by subtracting the
+        # `server_processing_ms` we publish here.
         self.metrics.record_ns("decode_to_recv", recv_ns, infer_start)
         self.metrics.record_ns("infer", infer_start, infer_end)
         self.metrics.record_ns("track", infer_end, track_end)
         self.metrics.record_ns("control", track_end, control_end)
         self.metrics.record_ns("server_total", recv_ns, send_ns)
-        self.metrics.record_ns("end_to_end_server", packet.timestamp_capture_ns, send_ns)
         self.metrics.record_ns("pose_infer_ms", infer_start, infer_end)
         self.metrics.record_ns("head_select_ms", head_select_start, head_select_end)
         self.metrics.record_value("head_valid_rate", 1.0 if keypoint_valid else 0.0)
