@@ -285,6 +285,7 @@ PID
 
 
 
+版本1:
 客户端安装依赖：python -m pip install -r requirements.txt
 客户端安装依赖（国内）：python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
      或者清华大学镜像：python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
@@ -298,3 +299,9 @@ server依赖下载：
    apt-get install -y libgl1 libglib2.0-0
 
 生成证书：python3 tools/generate_quic_cert.py --out-dir configs/certs --san 117.50.44.64
+
+
+
+版本2（接通 TensorRT）：
+pip install tensorrt
+pip install onnx onnxslim -i https://pypi.tuna.tsinghua.edu.cn/simple
