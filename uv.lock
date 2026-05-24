@@ -1491,6 +1491,8 @@ name = "yolo-server"
 version = "0.1.0"
 source = { editable = "yolo-server" }
 dependencies = [
+    { name = "numpy" },
+    { name = "opencv-python" },
     { name = "pillow" },
     { name = "pyyaml" },
     { name = "ultralytics" },
@@ -1498,6 +1500,8 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "numpy", specifier = ">=1.23.0" },
+    { name = "opencv-python", specifier = ">=4.6.0" },
     { name = "pillow", specifier = ">=10.0.0" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "ultralytics", specifier = ">=8.4.0" },

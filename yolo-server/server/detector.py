@@ -4,7 +4,6 @@ import math
 import os
 import time
 from dataclasses import dataclass, field
-from io import BytesIO
 from typing import Optional
 
 from .pose.head_selector import COCO_HEAD_KEYPOINTS, select_head
@@ -162,6 +161,8 @@ class UltralyticsPoseDetector(Detector):
         imgsz: int = 640,
     ) -> None:
         from ultralytics import YOLO  # type: ignore
+        import cv2  # type: ignore
+        import numpy as np
 
         self.model = YOLO(model_path)
         self.model_path = model_path
@@ -169,6 +170,8 @@ class UltralyticsPoseDetector(Detector):
         self.min_keypoint_conf = min_keypoint_conf
         self.head_indices = head_indices
         self.imgsz = int(imgsz)
+        self._cv2 = cv2
+        self._np = np
 
     def _predict(self, image):
         """Hook point so the TRT subclass can request half-precision inference
@@ -178,9 +181,12 @@ class UltralyticsPoseDetector(Detector):
         return self.model.predict(image, verbose=False, imgsz=self.imgsz)
 
     def detect(self, packet: VideoPacket) -> list[PoseDetection]:
-        from PIL import Image
-
-        image = Image.open(BytesIO(packet.payload)).convert("RGB")
+        encoded = self._np.frombuffer(packet.payload, dtype=self._np.uint8)
+        # OpenCV decodes to BGR; Ultralytics treats ndarray inputs as
+        # OpenCV-style BGR, while only PIL.Image inputs are RGB.
+        image = self._cv2.imdecode(encoded, self._cv2.IMREAD_COLOR)
+        if image is None:
+            return []
         results = self._predict(image)
         detections: list[PoseDetection] = []
         det_idx = 0

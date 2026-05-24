@@ -14,10 +14,11 @@ Covered cases (per Stage-3 acceptance + reviewer additions):
   6. Valid engine path             -> UltralyticsTrtDetector (wrapped in _FallbackDetector)
   7. TRT detect() returns nonzero head_x/head_y from keypoints (NOT bbox center)
   8. TRT predict() received half=True
-  9. Direct PT first-detect failure -> NullDetector synthetic head, no exception
- 10. Engine fail + PT fail         -> NullDetector synthetic head, no exception
- 11. No model + no engine          -> NullDetector
- 12. Engine fail + no PT           -> NullDetector synthetic head, no exception
+  9. Corrupt image payload         -> empty detections, no fallback swap
+ 10. Direct PT first-detect failure -> NullDetector synthetic head, no exception
+ 11. Engine fail + PT fail         -> NullDetector synthetic head, no exception
+ 12. No model + no engine          -> NullDetector
+ 13. Engine fail + no PT           -> NullDetector synthetic head, no exception
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ def main() -> int:
     _case_valid_engine_selects_trt(detector_mod)
     _case_trt_detect_returns_nonzero_head(detector_mod)
     _case_trt_predict_uses_half_true(detector_mod)
+    _case_cv2_decode_failure_returns_empty_list(detector_mod)
     _case_direct_pt_first_detect_failure_falls_back_to_null(detector_mod)
     _case_engine_then_pt_failure_falls_back_to_null(detector_mod)
     _case_no_model_no_engine_uses_null(detector_mod)
@@ -53,7 +55,21 @@ def main() -> int:
     return 0
 
 
-# ----------------------------- fake ultralytics / PIL ------------------------
+# ------------------------ fake ultralytics / cv2 / numpy ----------------------
+
+
+class _FakeEncodedArray:
+    def __init__(self, payload: bytes, dtype) -> None:
+        self.payload = payload
+        self.dtype = dtype
+
+
+class _FakeBgrImage:
+    color_order = "BGR"
+
+    def __init__(self, encoded: _FakeEncodedArray, flags: int) -> None:
+        self.encoded = encoded
+        self.flags = flags
 
 
 class _FakeBox:
@@ -136,7 +152,14 @@ class _FakeYOLO:
 
     def predict(self, image, verbose=False, imgsz=640, half=False, **kwargs):  # noqa: D401
         _FakeYOLO.predict_log.append(
-            {"path": self.path, "verbose": verbose, "imgsz": imgsz, "half": half, "extra": dict(kwargs)}
+            {
+                "path": self.path,
+                "verbose": verbose,
+                "imgsz": imgsz,
+                "half": half,
+                "extra": dict(kwargs),
+                "image_color_order": getattr(image, "color_order", None),
+            }
         )
         if any(sub in self.path for sub in _FakeYOLO.raise_on_predict_substrings):
             raise RuntimeError(f"fake YOLO refuses to predict on {self.path!r}")
@@ -164,30 +187,37 @@ class _FakeYOLO:
 
 
 def _install_fake_modules() -> None:
-    """Replace `ultralytics` and `PIL` with stubs so detector.py can import
+    """Replace `ultralytics`, `cv2`, and `numpy` with stubs so detector.py can import
     them without the real GPU/TRT deps being installed.
     """
     ultralytics_mod = types.ModuleType("ultralytics")
     ultralytics_mod.YOLO = _FakeYOLO  # type: ignore[attr-defined]
     sys.modules["ultralytics"] = ultralytics_mod
 
-    # Minimal PIL.Image stub — detector.detect() only calls
-    # `Image.open(BytesIO(...)).convert("RGB")` and then hands the result to
-    # `model.predict`, which is our fake.
-    pil_mod = types.ModuleType("PIL")
-    image_mod = types.ModuleType("PIL.Image")
+    numpy_mod = types.ModuleType("numpy")
+    numpy_mod.uint8 = "uint8"  # type: ignore[attr-defined]
+    numpy_mod.frombuffer_log = []  # type: ignore[attr-defined]
 
-    class _FakeImage:
-        def convert(self, mode: str):
-            return self
+    def _fake_frombuffer(payload, dtype=None):
+        numpy_mod.frombuffer_log.append({"payload": payload, "dtype": dtype})  # type: ignore[attr-defined]
+        return _FakeEncodedArray(payload=payload, dtype=dtype)
 
-    def _fake_open(_buf):
-        return _FakeImage()
+    numpy_mod.frombuffer = _fake_frombuffer  # type: ignore[attr-defined]
+    sys.modules["numpy"] = numpy_mod
 
-    image_mod.open = _fake_open  # type: ignore[attr-defined]
-    pil_mod.Image = image_mod    # type: ignore[attr-defined]
-    sys.modules["PIL"] = pil_mod
-    sys.modules["PIL.Image"] = image_mod
+    cv2_mod = types.ModuleType("cv2")
+    cv2_mod.IMREAD_COLOR = 1  # type: ignore[attr-defined]
+    cv2_mod.decode_returns_none = False  # type: ignore[attr-defined]
+    cv2_mod.imdecode_log = []  # type: ignore[attr-defined]
+
+    def _fake_imdecode(encoded, flags):
+        cv2_mod.imdecode_log.append({"encoded": encoded, "flags": flags})  # type: ignore[attr-defined]
+        if cv2_mod.decode_returns_none:  # type: ignore[attr-defined]
+            return None
+        return _FakeBgrImage(encoded=encoded, flags=flags)
+
+    cv2_mod.imdecode = _fake_imdecode  # type: ignore[attr-defined]
+    sys.modules["cv2"] = cv2_mod
 
 
 def _import_detector_with_fakes():
@@ -215,7 +245,7 @@ def _import_detector_with_fakes():
 
 def _make_video_packet():
     """Build a VideoPacket that satisfies the detector path. Payload bytes are
-    never decoded — the fake PIL stub ignores them — so any non-empty bytes
+    decoded by fake cv2 into a dummy BGR image, so any non-empty bytes
     object is fine.
     """
     from server.protocol import VideoPacket  # type: ignore
@@ -256,6 +286,10 @@ def _reset_fake_yolo() -> None:
     _FakeYOLO.last_constructed_path = None
     _FakeYOLO.construct_log = []
     _FakeYOLO.predict_log = []
+    cv2_mod = sys.modules.get("cv2")
+    if cv2_mod is not None and hasattr(cv2_mod, "decode_returns_none"):
+        cv2_mod.decode_returns_none = False  # type: ignore[attr-defined]
+        cv2_mod.imdecode_log = []  # type: ignore[attr-defined]
 
 
 def _underlying_primary(det, detector_mod):
@@ -446,6 +480,10 @@ def _case_trt_detect_returns_nonzero_head(detector_mod) -> None:
         packet = _make_video_packet()
         detections = det.detect(packet)
         _assert(len(detections) == 1, f"expected one fake detection, got {len(detections)}")
+        _assert(
+            _FakeYOLO.predict_log[-1]["image_color_order"] == "BGR",
+            f"detector should pass OpenCV BGR ndarray through to YOLO, got {_FakeYOLO.predict_log[-1]!r}",
+        )
         d = detections[0]
         # Head must come from the keypoint cluster (nose ≈ 100, 50), not the
         # bbox center (≈ 100, 120). Specifically guard against any regression
@@ -513,6 +551,38 @@ def _case_trt_predict_uses_half_true(detector_mod) -> None:
             pt_calls and pt_calls[0]["half"] is False,
             f"PT predict() should NOT request half=True, got {pt_calls!r}",
         )
+
+
+def _case_cv2_decode_failure_returns_empty_list(detector_mod) -> None:
+    """A malformed JPEG should be dropped as an empty detector frame.
+
+    Raising here would make _FallbackDetector permanently abandon the real
+    model for a transient network/payload blip, which is worse than one lost
+    frame.
+    """
+    _reset_fake_yolo()
+    cv2_mod = sys.modules["cv2"]
+    cv2_mod.decode_returns_none = True  # type: ignore[attr-defined]
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pt = _make_pt_file(tmpdir)
+            det = detector_mod.build_detector(
+                model_path=pt,
+                target_class=None,
+                engine_path=None,
+            )
+            detections = det.detect(_make_video_packet())
+            _assert(detections == [], f"bad image payload should return [], got {detections!r}")
+            _assert(
+                _FakeYOLO.predict_log == [],
+                f"predict() must not be called when cv2.imdecode returns None, got {_FakeYOLO.predict_log!r}",
+            )
+            _assert(
+                isinstance(det._primary, detector_mod.UltralyticsPoseDetector),  # noqa: SLF001
+                "decode failure should not trigger a permanent fallback swap",
+            )
+    finally:
+        cv2_mod.decode_returns_none = False  # type: ignore[attr-defined]
 
 
 def _case_direct_pt_first_detect_failure_falls_back_to_null(detector_mod) -> None:
