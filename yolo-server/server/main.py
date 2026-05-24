@@ -137,10 +137,10 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
             cfg_resolve(raw.lost_after_frames, config, "pose.lost_after_frames", 10)
         ),
         filter_reject_reset_after=int(
-            cfg_get(config, "pose.filter_reject_reset_after", 30)
+            cfg_get(config, "pose.filter_reject_reset_after", 3)
         ),
         max_target_speed_px_per_s=float(
-            cfg_resolve(raw.max_target_speed, config, "pose.max_target_speed_px_per_s", 12000.0)
+            cfg_resolve(raw.max_target_speed, config, "pose.max_target_speed_px_per_s", 30000.0)
         ),
         imgsz=_resolve_imgsz(cfg_get(config, "model.input_size", 640)),
         kp_x=float(kp),

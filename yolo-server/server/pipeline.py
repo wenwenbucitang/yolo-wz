@@ -19,7 +19,10 @@ class PipelineConfig:
     # implausible jump), the Kalman + filter + PID state is reset so the
     # next accepted measurement re-locks the system. Distinct from
     # lost_after_frames, which counts frames with *no* head at all.
-    filter_reject_reset_after: int = 30
+    # Tight by design: a long window here would let the client coast on
+    # stale predictions for tens of frames, exactly the "ghost trajectory"
+    # symptom we are eliminating in favor of instant lock-on.
+    filter_reject_reset_after: int = 3
     latency_compensation_ms: float = 30.0
     min_box_confidence: float = 0.3
     min_head_conf: float = 0.35
@@ -144,6 +147,20 @@ class InferencePipeline:
                 self._active_target_id = target.track_id
         else:
             # Track present and carries a head — feed the filter / Kalman.
+            # Detect track-id switch BEFORE handing the measurement to the
+            # filter / Kalman: otherwise the new track's first head would be
+            # judged against the previous person's last position (and almost
+            # certainly rejected as a jump) and Kalman.update would treat the
+            # measurement as a continuation of an unrelated trajectory.
+            if self._active_target_id is not None and target.track_id != self._active_target_id:
+                self.metrics.increment("track_id_switch_count")
+                self.estimator.reset()
+                self.keypoint_filter.reset()
+                self.controller.reset()
+                self._consecutive_filter_reject = 0
+                self._last_head_xy = None
+            self._active_target_id = target.track_id
+
             ts_s = packet.timestamp_capture_ns / 1e9
             if self.keypoint_filter.accept(
                 _as_head_point(target.head_x, target.head_y, target.head_confidence),
@@ -160,9 +177,9 @@ class InferencePipeline:
                 # Sample rejected — the track is still alive, just don't trust
                 # this one measurement. Do NOT advance _consecutive_lost: that
                 # would mistake a few fast-motion outliers for losing the
-                # target. After enough consecutive rejections we reset the
-                # Kalman/filter/PID so the next accepted sample re-locks
-                # rather than being pulled toward the stale predicted state.
+                # target. After filter_reject_reset_after consecutive rejects
+                # we reset Kalman/filter/PID so the next accepted sample
+                # re-locks rather than coasting on stale state.
                 self._consecutive_filter_reject += 1
                 self.metrics.increment("keypoint_filter_rejected_count")
                 if self._consecutive_filter_reject >= self.config.filter_reject_reset_after:
@@ -171,10 +188,6 @@ class InferencePipeline:
                     self.controller.reset()
                     self._consecutive_filter_reject = 0
                     self._last_head_xy = None
-
-            if self._active_target_id is not None and target.track_id != self._active_target_id:
-                self.metrics.increment("track_id_switch_count")
-            self._active_target_id = target.track_id
             target_id = target.track_id
             confidence = target.confidence
 
@@ -185,12 +198,18 @@ class InferencePipeline:
             if keypoint_valid:
                 self._last_head_xy = (head_x, head_y)
 
-        # Unified mode + PID dispatch — applies to both branches above. The
-        # prediction payload is the control surface during brief keypoint loss:
-        # clients can keep moving toward the Kalman state without pretending it
-        # is a measured head.
+        # prediction_valid is the *fallback* control surface for brief
+        # keypoint loss only. On frames where keypoint_valid=True we leave
+        # prediction_valid=False so the client unambiguously locks onto the
+        # measured head (no "which one wins" branch). Kalman still has fresh
+        # state from the just-accepted measurement, ready for the next frame
+        # if that one drops out.
         ahead = self.estimator.predict_ahead(self.config.latency_compensation_ms / 1000.0)
-        if self.estimator.has_state and self._consecutive_lost < self.config.lost_after_frames:
+        if (
+            not keypoint_valid
+            and self.estimator.has_state
+            and self._consecutive_lost < self.config.lost_after_frames
+        ):
             prediction_valid = True
             predicted_x = ahead.x
             predicted_y = ahead.y
@@ -202,13 +221,13 @@ class InferencePipeline:
             mode = "lost"
             pid_step = PidStep(0.0, 0.0, 0.0, 0.0)
         else:
-            if prediction_valid:
+            if self.estimator.has_state:
                 pid_step = self.controller.step(ahead.x, ahead.y, aim_x, aim_y)
             else:
                 # No prior Kalman state — emit zero step instead of pulling
                 # the cursor toward ROI origin.
                 pid_step = PidStep(0.0, 0.0, 0.0, 0.0)
-            mode = "track" if target is not None or prediction_valid else "lost"
+            mode = "track" if (target is not None or self.estimator.has_state) else "lost"
 
         control_end = now_ns()
         send_ns = control_end

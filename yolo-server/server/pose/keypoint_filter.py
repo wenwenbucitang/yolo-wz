@@ -10,18 +10,18 @@ from .head_selector import HeadPoint
 @dataclass(slots=True)
 class KeypointFilterConfig:
     min_head_conf: float = 0.35
-    # Reject a new head measurement only when it jumps further than the
-    # *larger* of a small constant outlier guard (`max_jump_px`) and the
-    # distance a target could plausibly cover at `max_target_speed_px_per_s`
-    # within the inter-frame dt. Adaptive scaling keeps the gate stable at
-    # 60+ FPS (small dt → guard dominates) and lets legitimate fast motion
-    # through at lower FPS / post-occlusion (large dt → speed*dt dominates).
-    # Kalman still smooths whatever is accepted. 0/inf on either bound
-    # disables that side; the dt window check (max_jump_window_s) still
-    # short-circuits the gate entirely on long gaps so recovery isn't poisoned.
-    max_jump_px: float = 200.0
+    # Jump gate is intentionally loose: this stack is optimised for
+    # instant lock-on to fast-moving targets, so legitimate big jumps
+    # (sudden appearance, large camera pan, very fast lateral motion)
+    # MUST get through and not be misread as outliers — every rejected
+    # frame is a frame the client coasts on a stale prediction instead
+    # of snapping to the real head. ByteTrack already provides per-track
+    # continuity, so the remaining job here is single-frame keypoint
+    # noise on a stable track, which min_head_conf handles. Accept a
+    # measurement when distance < max(max_jump_px, speed*dt).
+    max_jump_px: float = 600.0
     max_jump_window_s: float = 0.1
-    max_target_speed_px_per_s: float = 12000.0
+    max_target_speed_px_per_s: float = 30000.0
 
 
 class KeypointFilter:

@@ -19,29 +19,31 @@ encode:
 
 network:
   protocol: quic             # quic | tcp | udp. QUIC is the default; requires the `quic:` block below.
-  server_ip: 117.50.213.46
+  server_ip: 117.50.215.38
   video_port: 6006           # override with the public mapped port from AutoDL
   control_port: 6006         # ignored in TCP/QUIC mode; controls return on same connection
 
 # QUIC client settings — honored only when network.protocol == "quic".
 quic:
   ca_file: certs/server.pem      # 相对 YAML 目录，跟 server 同一套规则
-  server_name: 117.50.213.46      # 必须和证书的 SAN 一致
+  server_name: 117.50.215.38      # 必须和证书的 SAN 一致
   insecure: false
   max_datagram_size: 1100
 
 executor:
   type: dry_run              # dry_run | quartz. 'hid' = placeholder.
-  # High-refresh defaults: per-frame burst clamps are sized so 60+ FPS does
-  # not chop large motion into staircase steps, while max_rate_px_per_s keeps
-  # the overall pixel/second budget controlled. max_accel_px_per_s2 prevents
-  # jerk; follow_time_ms shapes how aggressively the cursor closes the error.
-  max_dx: 64.0
-  max_dy: 64.0
-  max_rate_px_per_s: 9000.0
-  max_accel_px_per_s2: 120000.0
-  follow_time_ms: 35.0
+  # Instant-lock defaults: each frame closes as much of the on-screen error
+  # as the per-frame burst (max_dx/dy) and the long-term px/s budget
+  # (max_rate_px_per_s) permit. No velocity/acceleration smoothing — the
+  # tracking target is fast and short-lived, response time is the priority.
+  # max_predict_age_ms bounds how long the executor will coast on Kalman
+  # predicted points after the last real keypoint; past it the cursor
+  # halts rather than drift along a stale trajectory.
+  max_dx: 256.0
+  max_dy: 256.0
+  max_rate_px_per_s: 18000.0
   deadzone_px: 1.0
+  max_predict_age_ms: 40.0
   watchdog_ms: 100.0
   max_control_age_ms: 120.0
 

@@ -1,4 +1,4 @@
-"""Smoke tests for the prediction/coasting + motion-shaping pass.
+"""Smoke tests for the instant-lock control pass.
 
 Pure Python — no torch, no display, no network. Run with:
 
@@ -7,18 +7,29 @@ Pure Python — no torch, no display, no network. Run with:
 Covers:
   A. Protocol round-trip with prediction_valid / predicted_x/y/vx/vy and
      back-compat decode of older packets that omit them.
-  B. Pipeline: brief keypoint loss with Kalman state present → mode=track,
-     valid=True, keypoint_valid=False, prediction_valid=True; after
-     lost_after_frames consecutive misses → mode=lost.
-  C. Executor target-selection priority: predicted > measured head > skip.
-  D. Motion shaping: no overshoot (small + large error), velocity reset on
-     stop() and on target_id change, dt-aware step size that preserves the
-     px/s budget as FPS changes, and the burst / rate / accel clamps.
+  B. Pipeline:
+       - keypoint_valid frame: prediction_valid=False (server emits the
+         prediction payload ONLY when the keypoint is missing, so the
+         client never has to choose between two truths on a fresh frame).
+       - brief keypoint loss with Kalman state present: mode=track,
+         valid=True, keypoint_valid=False, prediction_valid=True.
+       - lost_after_frames consecutive misses → mode=lost.
+       - track-id switch immediately resets Kalman + filter + PID so the
+         new id is not judged against the previous person's state.
+       - filter_reject_reset_after consecutive rejects clears Kalman so
+         the client stops coasting on a stale prediction.
+  C. Executor target-selection:
+       - keypoint_valid=True ALWAYS wins, even if prediction is also valid.
+       - keypoint_valid=False + prediction_valid=True + age within
+         max_predict_age_ms → coast on prediction.
+       - prediction past max_predict_age_ms → halt (return None).
+       - first frame with no prior keypoint → halt regardless of
+         prediction_valid.
+       - nothing valid → halt.
 
-The mac and Windows executors share the same _shape_step helpers (one file
-per platform but identical math), so we exercise the mac module by default;
-the Windows module is also imported to confirm both APIs surface the same
-ExecutorLimits fields.
+The mac and Windows executors are independent files but share the same
+contract; we exercise mac by default and explicitly sanity-check Windows
+for cross-platform parity of ExecutorLimits + _resolve_target_point.
 """
 from __future__ import annotations
 
@@ -46,24 +57,19 @@ def main() -> int:
     _test_protocol_cross_decode(server_proto, mac_proto)
     _test_protocol_cross_decode(server_proto, win_proto)
 
+    _test_pipeline_emits_no_prediction_on_fresh_keypoint()
     _test_pipeline_coasts_through_brief_loss()
     _test_pipeline_lost_after_threshold()
+    _test_pipeline_track_switch_resets_state()
+    _test_pipeline_filter_reject_resets_state()
 
-    _test_executor_prefers_prediction(mac_exec)
-    _test_executor_falls_back_to_head(mac_exec)
-    _test_executor_skips_when_nothing_valid(mac_exec)
+    for mod in (mac_exec, win_exec):
+        _test_executor_prefers_head(mod)
+        _test_executor_uses_prediction_when_keypoint_missing(mod)
+        _test_executor_halts_when_prediction_too_old(mod)
+        _test_executor_halts_before_first_keypoint(mod)
+        _test_executor_skips_when_nothing_valid(mod)
 
-    _test_motion_no_overshoot_small_error(mac_exec)
-    _test_motion_no_overshoot_large_error(mac_exec)
-    _test_motion_burst_clamp(mac_exec)
-    _test_motion_rate_clamp(mac_exec)
-    _test_motion_accel_clamp(mac_exec)
-    _test_motion_velocity_reset_on_stop(mac_exec)
-    _test_motion_velocity_reset_on_target_switch(mac_exec)
-    _test_motion_dt_aware_step(mac_exec)
-
-    # Confirm the Windows executor surfaces the same control knobs so the
-    # YAML/CLI wiring in win-app/app/main.py stays in sync with mac-app.
     _test_limits_surface_parity(mac_exec, win_exec)
 
     print("control pipeline smoke ok")
@@ -192,22 +198,25 @@ def _test_protocol_cross_decode(server_proto, client_proto) -> None:
 # ---------- B. Pipeline ----------
 
 
-def _build_pipeline(lost_after_frames: int = 5):
-    detector = importlib.import_module("server.detector")
+def _build_pipeline(lost_after_frames: int = 5, filter_reject_reset_after: int = 3):
+    detector_mod = importlib.import_module("server.detector")
     tracker_mod = importlib.import_module("server.tracker")
     pipeline_mod = importlib.import_module("server.pipeline")
     controller_mod = importlib.import_module("server.controller")
     estimator_mod = importlib.import_module("server.estimator")
     common_mod = importlib.import_module("server.common")
 
-    cfg = tracker_mod.TrackerConfig(track_buffer=lost_after_frames + 2)
+    cfg = tracker_mod.TrackerConfig(track_buffer=lost_after_frames + 5)
     pipeline = pipeline_mod.InferencePipeline(
-        detector=detector.NullDetector(),
+        detector=detector_mod.NullDetector(),
         tracker=tracker_mod.ByteTracker(cfg),
         estimator=estimator_mod.KalmanEstimator2D(estimator_mod.KalmanConfig()),
         controller=controller_mod.PidController(controller_mod.PidConfig()),
         metrics=common_mod.MetricsRegistry(pipeline_mod.METRIC_SPECS),
-        config=pipeline_mod.PipelineConfig(lost_after_frames=lost_after_frames),
+        config=pipeline_mod.PipelineConfig(
+            lost_after_frames=lost_after_frames,
+            filter_reject_reset_after=filter_reject_reset_after,
+        ),
     )
     protocol = importlib.import_module("server.protocol")
 
@@ -226,6 +235,50 @@ def _build_pipeline(lost_after_frames: int = 5):
     return pipeline, packet
 
 
+class _FixedDetector:
+    """Returns a single PoseDetection per frame.
+
+    Each entry in `frames` is either None (no detection) or a tuple
+    ((bbox_cx, bbox_cy), (head_x, head_y)). Splitting bbox center from head
+    point lets us keep ByteTrack happy (stable bbox → same track_id) while
+    feeding the keypoint filter an outlier head — exactly the situation that
+    exercises filter_reject_reset_after.
+    """
+
+    def __init__(self, frames, conf: float = 0.9, bbox_half: float = 20.0):
+        self._frames = list(frames)
+        self._conf = conf
+        self._bbox_half = bbox_half
+        self._i = 0
+
+    def detect(self, _packet):
+        if self._i >= len(self._frames):
+            return []
+        entry = self._frames[self._i]
+        self._i += 1
+        if entry is None:
+            return []
+        (cx, cy), (hx, hy) = entry
+        det_mod = importlib.import_module("server.detector")
+        return [
+            det_mod.PoseDetection(
+                detection_id=0,
+                bbox_xyxy=(
+                    cx - self._bbox_half, cy - self._bbox_half,
+                    cx + self._bbox_half, cy + self._bbox_half,
+                ),
+                box_confidence=self._conf,
+                class_id=0,
+                keypoints_xy=[(hx, hy)],
+                keypoints_conf=[self._conf],
+                head_x=hx,
+                head_y=hy,
+                head_confidence=self._conf,
+                keypoint_valid=True,
+            )
+        ]
+
+
 def _run_pipeline_test(test_fn):
     sys.path.insert(0, str(ROOT / "yolo-server"))
     try:
@@ -237,17 +290,37 @@ def _run_pipeline_test(test_fn):
         sys.path.remove(str(ROOT / "yolo-server"))
 
 
+def _test_pipeline_emits_no_prediction_on_fresh_keypoint() -> None:
+    """On a frame where the keypoint is valid, prediction_valid MUST be False.
+
+    This is the contract that lets the client decide unambiguously: a fresh
+    measurement always wins, no need to compare against a same-frame
+    prediction that would otherwise be 30ms ahead of it.
+    """
+
+    def run():
+        pipeline, packet = _build_pipeline()
+        first = pipeline.run(packet(0), recv_ns=1_000_000_000)
+        _assert(first.keypoint_valid is True, "primer frame must produce keypoint_valid=True")
+        _assert(
+            first.prediction_valid is False,
+            "server must NOT emit prediction_valid=True on a fresh-keypoint frame "
+            "(client should never have to pick between head and prediction)",
+        )
+        # And it should report the measured head, not zeros.
+        _assert(first.head_x > 0.0 and first.head_y > 0.0, "head_x/head_y must be populated on fresh frame")
+
+    _run_pipeline_test(run)
+
+
 def _test_pipeline_coasts_through_brief_loss() -> None:
     def run():
         pipeline, packet = _build_pipeline(lost_after_frames=5)
 
-        # Prime with a real head detection so the Kalman has state.
+        # Prime with a real head detection so the Kalman gets state.
         first = pipeline.run(packet(0), recv_ns=1_000_000_000)
         _assert(first.keypoint_valid, "primer frame must produce keypoint_valid=True")
-        _assert(first.prediction_valid, "primer frame should expose prediction once Kalman has state")
 
-        # Now feed empty-detector frames so the pipeline must coast on
-        # Kalman alone. _consecutive_lost stays < lost_after_frames.
         class _EmptyDetector:
             def detect(self, _packet):
                 return []
@@ -259,8 +332,10 @@ def _test_pipeline_coasts_through_brief_loss() -> None:
             _assert(ctrl.valid is True, f"coast frame {i} must keep valid=True")
             _assert(ctrl.keypoint_valid is False, f"coast frame {i} must report keypoint_valid=False")
             _assert(ctrl.prediction_valid is True, f"coast frame {i} must expose prediction_valid=True")
-            _assert(ctrl.predicted_x != 0.0 or ctrl.predicted_y != 0.0,
-                    f"coast frame {i} must emit a predicted position from Kalman state")
+            _assert(
+                ctrl.predicted_x != 0.0 or ctrl.predicted_y != 0.0,
+                f"coast frame {i} must emit a predicted position from Kalman state",
+            )
 
     _run_pipeline_test(run)
 
@@ -289,13 +364,191 @@ def _test_pipeline_lost_after_threshold() -> None:
     _run_pipeline_test(run)
 
 
+def _test_pipeline_track_switch_resets_state() -> None:
+    """When ByteTrack assigns a new track id mid-stream, the pipeline must
+    drop the prior Kalman/filter/PID state on the same frame — otherwise the
+    new track's first measurement is judged against the previous person's
+    last head position and the client coasts on a stale prediction."""
+
+    def run():
+        # Use the real pipeline + a hand-rigged tracker so we can force the
+        # track_id to flip on the second frame.
+        detector_mod = importlib.import_module("server.detector")
+        tracker_mod = importlib.import_module("server.tracker")
+        pipeline_mod = importlib.import_module("server.pipeline")
+        controller_mod = importlib.import_module("server.controller")
+        estimator_mod = importlib.import_module("server.estimator")
+        common_mod = importlib.import_module("server.common")
+        proto = importlib.import_module("server.protocol")
+
+        class _FakeTracker:
+            """Emits a single Track whose id we control externally."""
+
+            def __init__(self):
+                self.next_id = 1
+                self.next_head = (100.0, 100.0)
+
+            def update(self, _detections):
+                head_x, head_y = self.next_head
+                tr = tracker_mod.Track(
+                    track_id=self.next_id,
+                    x1=head_x - 20.0,
+                    y1=head_y - 20.0,
+                    x2=head_x + 20.0,
+                    y2=head_y + 20.0,
+                    confidence=0.9,
+                    class_id=0,
+                    lost_count=0,
+                    hits=1,
+                    head_x=head_x,
+                    head_y=head_y,
+                    head_confidence=0.9,
+                    keypoint_valid=True,
+                )
+                return [tr]
+
+            def main_target(self, tracks):
+                return tracks[0] if tracks else None
+
+        tracker = _FakeTracker()
+        pipeline = pipeline_mod.InferencePipeline(
+            detector=detector_mod.NullDetector(),
+            tracker=tracker,
+            estimator=estimator_mod.KalmanEstimator2D(estimator_mod.KalmanConfig()),
+            controller=controller_mod.PidController(controller_mod.PidConfig()),
+            metrics=common_mod.MetricsRegistry(pipeline_mod.METRIC_SPECS),
+            config=pipeline_mod.PipelineConfig(),
+        )
+
+        def packet(fid: int):
+            ts = 1_000_000_000 + fid * 16_000_000
+            return proto.VideoPacket(
+                frame_id=fid, timestamp_capture_ns=ts, timestamp_encode_ns=ts,
+                timestamp_client_send_ns=ts, width=640, height=480,
+                roi_x=0, roi_y=0, roi_w=640, roi_h=480, codec="jpeg", payload=b"",
+            )
+
+        # Frame 0: track_id=1 at (100,100) seeds Kalman.
+        ctrl0 = pipeline.run(packet(0), recv_ns=1_000_000_000)
+        _assert(ctrl0.track_id == 1, "primer must adopt track_id=1")
+        _assert(pipeline.estimator.has_state, "Kalman must have state after primer frame")
+
+        # Frame 1: new track_id=2 appears at (2000,2000). Distance from
+        # (100,100) is ~2687 px — comfortably above the loose default jump
+        # gate (max_jump_px=600, max_target_speed=30000 * 16ms ≈ 480), so
+        # without the pre-accept reset of keypoint_filter._last_x/_last_y the
+        # filter WOULD reject this frame and keypoint_valid would be False.
+        # The reset clears that anchor so the new track's first head is
+        # accepted and re-seeds Kalman from scratch.
+        tracker.next_id = 2
+        tracker.next_head = (2000.0, 2000.0)
+        ctrl1 = pipeline.run(packet(1), recv_ns=1_000_000_000 + 16_000_000)
+        _assert(ctrl1.track_id == 2, "must adopt new track_id=2")
+        _assert(
+            ctrl1.keypoint_valid is True,
+            "new track's first head must be accepted; if False, the pre-accept "
+            "keypoint_filter.reset() on track switch has regressed",
+        )
+        _assert(
+            _approx(ctrl1.head_x, 2000.0) and _approx(ctrl1.head_y, 2000.0),
+            "control must carry the new track's head, not coast on the old one",
+        )
+
+    _run_pipeline_test(run)
+
+
+def _test_pipeline_filter_reject_resets_state() -> None:
+    """After filter_reject_reset_after consecutive filter rejections, the
+    pipeline must drop Kalman state so the next frame stops emitting a
+    confident prediction. This is the bound on how long the client coasts on
+    a stale trajectory after a series of bad measurements."""
+
+    def run():
+        pose_mod = importlib.import_module("server.pose.keypoint_filter")
+        # Tight filter: anything more than 5 px away from the last accepted
+        # point counts as a jump under the test's 16ms dt.
+        kf = pose_mod.KeypointFilter(
+            pose_mod.KeypointFilterConfig(
+                min_head_conf=0.1,
+                max_jump_px=5.0,
+                max_jump_window_s=0.1,
+                max_target_speed_px_per_s=0.0,  # disable adaptive bound
+            )
+        )
+
+        detector_mod = importlib.import_module("server.detector")
+        tracker_mod = importlib.import_module("server.tracker")
+        pipeline_mod = importlib.import_module("server.pipeline")
+        controller_mod = importlib.import_module("server.controller")
+        estimator_mod = importlib.import_module("server.estimator")
+        common_mod = importlib.import_module("server.common")
+        proto = importlib.import_module("server.protocol")
+
+        # Sequence: bbox stays anchored at (100,100) so ByteTrack keeps the
+        # same track_id across all frames; only the head point jumps so the
+        # KeypointFilter is what gates accept/reject.
+        det = _FixedDetector(
+            frames=[
+                ((100.0, 100.0), (100.0, 100.0)),  # accepted, seeds Kalman
+                ((100.0, 100.0), (500.0, 500.0)),  # rejected (head jump > 5 px)
+                ((100.0, 100.0), (500.0, 500.0)),  # rejected
+                ((100.0, 100.0), (500.0, 500.0)),  # rejected → triggers reset
+                ((100.0, 100.0), (500.0, 500.0)),  # accepted (filter is fresh)
+            ],
+            bbox_half=40.0,  # generous IoU overlap so ByteTrack never re-IDs
+        )
+        pipeline = pipeline_mod.InferencePipeline(
+            detector=det,
+            tracker=tracker_mod.ByteTracker(tracker_mod.TrackerConfig(track_buffer=10)),
+            estimator=estimator_mod.KalmanEstimator2D(estimator_mod.KalmanConfig()),
+            controller=controller_mod.PidController(controller_mod.PidConfig()),
+            metrics=common_mod.MetricsRegistry(pipeline_mod.METRIC_SPECS),
+            config=pipeline_mod.PipelineConfig(filter_reject_reset_after=3),
+            keypoint_filter=kf,
+        )
+
+        def packet(fid: int):
+            ts = 1_000_000_000 + fid * 16_000_000
+            return proto.VideoPacket(
+                frame_id=fid, timestamp_capture_ns=ts, timestamp_encode_ns=ts,
+                timestamp_client_send_ns=ts, width=640, height=480,
+                roi_x=0, roi_y=0, roi_w=640, roi_h=480, codec="jpeg", payload=b"",
+            )
+
+        ctrl0 = pipeline.run(packet(0), recv_ns=1_000_000_000)
+        _assert(ctrl0.keypoint_valid, "seed frame must produce keypoint_valid=True")
+        _assert(pipeline.estimator.has_state, "Kalman must have state after seed")
+
+        # Two rejects so far — Kalman should still hold prior state.
+        for fid in (1, 2):
+            ctrl = pipeline.run(packet(fid), recv_ns=1_000_000_000 + fid * 16_000_000)
+            _assert(ctrl.keypoint_valid is False, f"frame {fid} should be rejected by filter")
+            _assert(
+                pipeline.estimator.has_state,
+                f"Kalman must still hold state after {fid} rejects (< reset_after=3)",
+            )
+
+        # Third reject hits the threshold and clears state inside the same call.
+        ctrl3 = pipeline.run(packet(3), recv_ns=1_000_000_000 + 3 * 16_000_000)
+        _assert(ctrl3.keypoint_valid is False, "frame 3 should still be rejected")
+        _assert(
+            pipeline.estimator.has_state is False,
+            "Kalman state must be cleared after filter_reject_reset_after consecutive rejects",
+        )
+
+        # Fourth frame: filter was reset, so the same point is now accepted
+        # (no last_x/last_y to compare against) and Kalman is re-seeded.
+        ctrl4 = pipeline.run(packet(4), recv_ns=1_000_000_000 + 4 * 16_000_000)
+        _assert(ctrl4.keypoint_valid is True, "post-reset frame must be accepted")
+        _assert(pipeline.estimator.has_state, "post-reset frame must re-seed Kalman state")
+
+    _run_pipeline_test(run)
+
+
 # ---------- C. Executor target-selection ----------
 
 
 def _make_client_control(executor_mod, **overrides):
-    # The mac/win executor modules import their own ControlPacket type from
-    # their app.protocol; reuse that so the dataclass call matches the slot
-    # layout the executor expects.
     proto = importlib.import_module(executor_mod.__name__.split(".")[0] + ".protocol")
     return _make_control(proto, **overrides)
 
@@ -304,208 +557,118 @@ def _aim_ctx(executor_mod, roi_x=0.0, roi_y=0.0, scale=1.0):
     return executor_mod.AimContext(roi_x=roi_x, roi_y=roi_y, scale=scale)
 
 
-def _test_executor_prefers_prediction(executor_mod) -> None:
-    control = _make_client_control(
-        executor_mod,
-        prediction_valid=True,
-        predicted_x=200.0,
-        predicted_y=100.0,
-        keypoint_valid=True,
-        head_x=10.0,
-        head_y=10.0,
+def _resolve(executor_mod, control, *, now_s, last_keypoint_ts_s, max_predict_age_ms=40.0):
+    return executor_mod._resolve_target_point(
+        control, _aim_ctx(executor_mod), now_s, last_keypoint_ts_s, max_predict_age_ms
     )
-    target = executor_mod._resolve_target_point(control, _aim_ctx(executor_mod))
-    _assert(target is not None, "target must resolve when prediction is valid")
-    tx, ty = target
-    _assert(_approx(tx, 200.0), f"prediction must beat raw head on x (got {tx})")
-    _assert(_approx(ty, 100.0), f"prediction must beat raw head on y (got {ty})")
 
 
-def _test_executor_falls_back_to_head(executor_mod) -> None:
+def _test_executor_prefers_head(executor_mod) -> None:
+    """keypoint_valid=True MUST win even when prediction is also valid.
+
+    The server is supposed to omit prediction on fresh-keypoint frames, but
+    the client must defend its own contract anyway: a measured head is more
+    trustworthy than any Kalman extrapolation."""
     control = _make_client_control(
         executor_mod,
-        prediction_valid=False,
-        predicted_x=0.0,
-        predicted_y=0.0,
         keypoint_valid=True,
         head_x=42.0,
         head_y=24.0,
+        prediction_valid=True,
+        predicted_x=999.0,
+        predicted_y=-999.0,
     )
-    target = executor_mod._resolve_target_point(control, _aim_ctx(executor_mod))
-    _assert(target is not None, "target must resolve when only head keypoint is valid")
-    tx, ty = target
-    _assert(_approx(tx, 42.0), f"head_x fallback failed (got {tx})")
-    _assert(_approx(ty, 24.0), f"head_y fallback failed (got {ty})")
+    result, ts = _resolve(executor_mod, control, now_s=10.0, last_keypoint_ts_s=None)
+    _assert(result is not None, "target must resolve on a fresh keypoint")
+    tx, ty = result
+    _assert(_approx(tx, 42.0), f"head_x must beat predicted_x (got {tx})")
+    _assert(_approx(ty, 24.0), f"head_y must beat predicted_y (got {ty})")
+    _assert(_approx(ts, 10.0), "fresh keypoint must refresh the freshness anchor to now")
+
+
+def _test_executor_uses_prediction_when_keypoint_missing(executor_mod) -> None:
+    """keypoint_valid=False but prediction_valid=True and we've had a recent
+    keypoint → coast on the prediction. The freshness anchor must not move."""
+    control = _make_client_control(
+        executor_mod,
+        keypoint_valid=False,
+        head_x=0.0,
+        head_y=0.0,
+        prediction_valid=True,
+        predicted_x=200.0,
+        predicted_y=100.0,
+    )
+    result, ts = _resolve(
+        executor_mod, control,
+        now_s=10.020,             # 20ms after last keypoint
+        last_keypoint_ts_s=10.0,  # well within max_predict_age_ms=40ms
+        max_predict_age_ms=40.0,
+    )
+    _assert(result is not None, "must coast on prediction when within max_predict_age_ms")
+    tx, ty = result
+    _assert(_approx(tx, 200.0), f"predicted_x not used (got {tx})")
+    _assert(_approx(ty, 100.0), f"predicted_y not used (got {ty})")
+    _assert(_approx(ts, 10.0), "coasting must NOT refresh the freshness anchor")
+
+
+def _test_executor_halts_when_prediction_too_old(executor_mod) -> None:
+    """If no fresh keypoint has arrived within max_predict_age_ms, the cursor
+    must halt rather than continue drifting along an outdated Kalman state."""
+    control = _make_client_control(
+        executor_mod,
+        keypoint_valid=False,
+        prediction_valid=True,
+        predicted_x=200.0,
+        predicted_y=100.0,
+    )
+    result, ts = _resolve(
+        executor_mod, control,
+        now_s=10.100,             # 100ms after last keypoint
+        last_keypoint_ts_s=10.0,
+        max_predict_age_ms=40.0,
+    )
+    _assert(result is None, "stale prediction must NOT move the cursor")
+    _assert(_approx(ts, 10.0), "stale-prediction halt must not change the anchor")
+
+
+def _test_executor_halts_before_first_keypoint(executor_mod) -> None:
+    """Until we have seen at least one keypoint we have nothing to anchor the
+    age check against — predictions alone must not move the cursor.
+
+    Without this, an executor that starts up while the server is mid-coast
+    on a previous session would silently follow whatever Kalman state the
+    server happens to hold."""
+    control = _make_client_control(
+        executor_mod,
+        keypoint_valid=False,
+        prediction_valid=True,
+        predicted_x=200.0,
+        predicted_y=100.0,
+    )
+    result, ts = _resolve(
+        executor_mod, control,
+        now_s=10.0,
+        last_keypoint_ts_s=None,  # never seen a keypoint
+        max_predict_age_ms=40.0,
+    )
+    _assert(result is None, "must not coast on prediction with no prior keypoint anchor")
+    _assert(ts is None, "anchor must stay None when nothing was applied")
 
 
 def _test_executor_skips_when_nothing_valid(executor_mod) -> None:
     control = _make_client_control(
         executor_mod,
-        prediction_valid=False,
         keypoint_valid=False,
+        prediction_valid=False,
     )
-    target = executor_mod._resolve_target_point(control, _aim_ctx(executor_mod))
-    _assert(target is None, "no movement when neither prediction nor head is valid")
-
-
-# ---------- D. Motion shaping ----------
-
-
-def _shape(executor_mod, error_x, error_y, dt_s, limits=None, state=None):
-    limits = limits or executor_mod.ExecutorLimits()
-    state = state or executor_mod._MotionState()
-    step_x, step_y = executor_mod._shape_step(error_x, error_y, dt_s, limits, state)
-    return step_x, step_y, state
-
-
-def _test_motion_no_overshoot_small_error(executor_mod) -> None:
-    # Tiny error must never produce a larger step.
-    step_x, step_y, _ = _shape(executor_mod, 0.5, -0.5, 1 / 60)
-    _assert(abs(step_x) <= 0.5 + 1e-6, "small +x error must not overshoot")
-    _assert(abs(step_y) <= 0.5 + 1e-6, "small -y error must not overshoot")
-
-
-def _test_motion_no_overshoot_large_error(executor_mod) -> None:
-    # Big error closed in one shot must stop exactly at the target.
-    limits = executor_mod.ExecutorLimits(
-        max_dx=10_000.0, max_dy=10_000.0,
-        max_rate_px_per_s=10_000_000.0,
-        max_accel_px_per_s2=10_000_000_000.0,
-        follow_time_s=1e-3,
-        deadzone_px=0.0,
+    result, ts = _resolve(
+        executor_mod, control, now_s=10.0, last_keypoint_ts_s=10.0, max_predict_age_ms=40.0,
     )
-    step_x, step_y, state = _shape(executor_mod, 300.0, -300.0, 1 / 60, limits=limits)
-    _assert(abs(step_x) <= 300.0 + 1e-6, "step must not exceed error on x")
-    _assert(abs(step_y) <= 300.0 + 1e-6, "step must not exceed error on y")
-    # And velocity stays bounded — the overshoot clamp should also normalize
-    # velocity to the actual step / dt so the next frame starts fresh.
-    _assert(state.velocity_x <= limits.max_rate_px_per_s, "velocity_x must stay under rate cap after clamp")
+    _assert(result is None, "no movement when neither prediction nor head is valid")
+    _assert(_approx(ts, 10.0), "skip must not change the anchor")
 
 
-def _test_motion_burst_clamp(executor_mod) -> None:
-    # An absurd desired velocity must be sliced to max_dx per frame.
-    limits = executor_mod.ExecutorLimits(
-        max_dx=20.0, max_dy=20.0,
-        max_rate_px_per_s=1_000_000.0,
-        max_accel_px_per_s2=1_000_000_000.0,
-        follow_time_s=1e-3,
-        deadzone_px=0.0,
-    )
-    step_x, step_y, _ = _shape(executor_mod, 1000.0, -1000.0, 1 / 60, limits=limits)
-    _assert(abs(step_x) <= 20.0 + 1e-6, f"burst clamp violated on x ({step_x})")
-    _assert(abs(step_y) <= 20.0 + 1e-6, f"burst clamp violated on y ({step_y})")
-
-
-def _test_motion_rate_clamp(executor_mod) -> None:
-    # With acceleration unbounded and burst loose, the only limit left should
-    # be max_rate_px_per_s. Step ≈ max_rate * dt.
-    limits = executor_mod.ExecutorLimits(
-        max_dx=10_000.0, max_dy=10_000.0,
-        max_rate_px_per_s=1000.0,
-        max_accel_px_per_s2=1_000_000_000.0,
-        follow_time_s=1e-3,
-        deadzone_px=0.0,
-    )
-    step_x, _, _ = _shape(executor_mod, 10_000.0, 0.0, 1 / 60, limits=limits)
-    expected = 1000.0 / 60.0
-    _assert(abs(step_x - expected) < 1.0, f"rate clamp wrong (got {step_x}, expected ≈{expected})")
-
-
-def _test_motion_accel_clamp(executor_mod) -> None:
-    # Starting from rest, a single frame must not jump straight to max rate.
-    limits = executor_mod.ExecutorLimits(
-        max_dx=10_000.0, max_dy=10_000.0,
-        max_rate_px_per_s=1_000_000.0,
-        max_accel_px_per_s2=6000.0,
-        follow_time_s=1e-3,
-        deadzone_px=0.0,
-    )
-    step_x, _, state = _shape(executor_mod, 10_000.0, 0.0, 1 / 60, limits=limits)
-    # Δv ≤ accel * dt = 6000 / 60 = 100 px/s → step ≤ 100/60 ≈ 1.67 px
-    expected_max = limits.max_accel_px_per_s2 / 60.0 / 60.0 + 1e-6
-    _assert(step_x <= expected_max, f"accel clamp wrong (got {step_x}, expected ≤{expected_max})")
-    _assert(state.velocity_x <= limits.max_accel_px_per_s2 / 60.0 + 1e-6,
-            "velocity must ramp, not snap to max rate")
-
-
-def _test_motion_velocity_reset_on_stop(executor_mod) -> None:
-    state = executor_mod._MotionState()
-    state.velocity_x = 500.0
-    state.velocity_y = -500.0
-    state.target_id = 7
-    state.last_apply_ts_s = 1.0
-    executor_mod._reset_motion(state)
-    _assert(state.velocity_x == 0.0, "stop() must zero velocity_x")
-    _assert(state.velocity_y == 0.0, "stop() must zero velocity_y")
-    _assert(state.target_id is None, "stop() must clear target_id")
-    _assert(state.last_apply_ts_s is None, "stop() must clear last_apply_ts_s")
-
-
-def _test_motion_velocity_reset_on_target_switch(executor_mod) -> None:
-    state = executor_mod._MotionState()
-    state.velocity_x = 500.0
-    state.velocity_y = 250.0
-    state.target_id = 7
-
-    # Same id → no reset.
-    control_same = _make_client_control(executor_mod, track_id=7, target_id=7)
-    executor_mod._sync_target_identity(state, control_same)
-    _assert(state.velocity_x == 500.0, "same track_id must not zero velocity")
-    _assert(state.target_id == 7, "same track_id must not change target_id")
-
-    # Different id → reset everything.
-    control_switch = _make_client_control(executor_mod, track_id=9, target_id=9)
-    executor_mod._sync_target_identity(state, control_switch)
-    _assert(state.velocity_x == 0.0, "target switch must zero velocity_x")
-    _assert(state.velocity_y == 0.0, "target switch must zero velocity_y")
-    _assert(state.target_id == 9, "target switch must adopt the new id")
-
-
-def _test_motion_dt_aware_step(executor_mod) -> None:
-    """Higher FPS must reduce per-frame step but keep the px/s budget.
-
-    Simulate the same total elapsed time at 60 vs 120 FPS, starting from rest
-    against the same large error. Total displacement should match within a
-    small tolerance.
-    """
-    limits = executor_mod.ExecutorLimits(
-        max_dx=10_000.0, max_dy=10_000.0,
-        max_rate_px_per_s=3000.0,
-        max_accel_px_per_s2=1_000_000.0,
-        follow_time_s=1e-3,
-        deadzone_px=0.0,
-    )
-
-    def simulate(fps: float, total_s: float = 0.2) -> float:
-        state = executor_mod._MotionState()
-        dt = 1.0 / fps
-        steps = int(total_s * fps)
-        displacement = 0.0
-        for _ in range(steps):
-            step_x, _ = executor_mod._shape_step(10_000.0, 0.0, dt, limits, state)
-            displacement += step_x
-        return displacement
-
-    d60 = simulate(60.0)
-    d120 = simulate(120.0)
-    # The two displacements should agree closely — both saturate at max_rate
-    # almost immediately, and the trapezoidal accel ramp is brief.
-    _assert(abs(d60 - d120) < 5.0, f"FPS change broke px/s budget (60: {d60}, 120: {d120})")
-    # Per-frame step at 120 FPS must be roughly half of 60 FPS.
-    state60 = executor_mod._MotionState()
-    state120 = executor_mod._MotionState()
-    # Prime each so velocity is at steady state (call once to ramp).
-    executor_mod._shape_step(10_000.0, 0.0, 1 / 60, limits, state60)
-    executor_mod._shape_step(10_000.0, 0.0, 1 / 120, limits, state120)
-    step60, _ = executor_mod._shape_step(10_000.0, 0.0, 1 / 60, limits, state60)
-    step120, _ = executor_mod._shape_step(10_000.0, 0.0, 1 / 120, limits, state120)
-    _assert(step120 < step60, f"higher FPS must reduce per-frame step (60: {step60}, 120: {step120})")
-    # Ratio close to 2 (allow slack for accel ramp non-linearity).
-    ratio = step60 / max(step120, 1e-9)
-    _assert(1.5 < ratio < 2.5, f"per-frame step ratio (60/120) should be ≈2, got {ratio}")
-
-
-# ---------- E. Cross-platform parity ----------
+# ---------- D. Cross-platform parity ----------
 
 
 def _test_limits_surface_parity(mac_exec, win_exec) -> None:
@@ -515,15 +678,24 @@ def _test_limits_surface_parity(mac_exec, win_exec) -> None:
         "max_dx",
         "max_dy",
         "max_rate_px_per_s",
-        "max_accel_px_per_s2",
-        "follow_time_s",
         "deadzone_px",
+        "max_predict_age_ms",
     ):
         _assert(hasattr(mac_limits, field), f"mac ExecutorLimits missing {field}")
         _assert(hasattr(win_limits, field), f"win ExecutorLimits missing {field}")
         _assert(
             getattr(mac_limits, field) == getattr(win_limits, field),
             f"ExecutorLimits.{field} default mismatch between mac and win",
+        )
+    # Old motion-shaping knobs must NOT come back without an audit.
+    for stale in ("max_accel_px_per_s2", "follow_time_s"):
+        _assert(
+            not hasattr(mac_limits, stale),
+            f"mac ExecutorLimits still carries stale knob {stale!r}",
+        )
+        _assert(
+            not hasattr(win_limits, stale),
+            f"win ExecutorLimits still carries stale knob {stale!r}",
         )
 
 

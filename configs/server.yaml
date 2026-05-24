@@ -40,7 +40,15 @@ pose:
   preferred_keypoints: [0, 1, 2]          # nose + eyes (Stage-3 fallback ordering)
   min_keypoint_conf: 0.35
   min_head_conf: 0.35
-  lost_after_frames: 10
+  lost_after_frames: 10                   # frames with NO head before mode=lost
+  # Instant-lock tuning: a small window for filter_reject_reset_after bounds
+  # how long the server keeps emitting a prediction after a run of bad keypoints
+  # — at 60 FPS, 3 frames ≈ 50ms. max_target_speed_px_per_s widens the
+  # KeypointFilter's adaptive jump gate so legitimate fast head motion is
+  # never misread as an outlier (the constant guard max_jump_px=600 still
+  # applies as a floor for short dt).
+  filter_reject_reset_after: 3
+  max_target_speed_px_per_s: 30000.0
 
 tracker:
   type: bytetrack            # 'bytetrack' = two-stage ByteTrack-style tracker; 'iou' keeps old fallback.

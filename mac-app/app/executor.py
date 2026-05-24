@@ -9,14 +9,31 @@ from .protocol import ControlPacket
 
 @dataclass(slots=True)
 class ExecutorLimits:
-    """Per doc §1.5 / §3.6: clamp, rate-limit, deadzone (all in display points)."""
+    """Per-frame motion bounds for the direct cursor path.
 
-    max_dx: float = 64.0
-    max_dy: float = 64.0
-    max_rate_px_per_s: float = 9000.0
-    max_accel_px_per_s2: float = 120000.0
-    follow_time_s: float = 0.035
+    Design: this stack prioritises *instant lock-on* over smoothness. We
+    apply only the bare minimum that prevents OS-level glitches:
+
+      * `max_dx` / `max_dy` — single-frame burst clamp so one delayed packet
+        cannot teleport the cursor across the screen.
+      * `max_rate_px_per_s` — long-term px/s budget so a stream of large
+        deltas cannot saturate the Quartz event tap faster than the OS can
+        render.
+      * `deadzone_px` — silence sub-pixel jitter at rest.
+      * `max_predict_age_ms` — how long the executor is willing to coast on
+        Kalman-predicted points after the last real keypoint was seen. Past
+        this the executor halts rather than drift along a stale trajectory.
+
+    There is intentionally NO velocity / acceleration / follow-time state:
+    every frame we close as much of the measured error as the burst and
+    rate clamps allow.
+    """
+
+    max_dx: float = 256.0
+    max_dy: float = 256.0
+    max_rate_px_per_s: float = 18000.0
     deadzone_px: float = 1.0
+    max_predict_age_ms: float = 40.0
 
 
 @dataclass(slots=True)
@@ -32,14 +49,6 @@ class AimContext:
     roi_x: float
     roi_y: float
     scale: float
-
-
-@dataclass(slots=True)
-class _MotionState:
-    velocity_x: float = 0.0
-    velocity_y: float = 0.0
-    last_apply_ts_s: float | None = None
-    target_id: int | None = None
 
 
 class DryRunExecutor:
@@ -62,18 +71,16 @@ class DryRunExecutor:
 
 
 class QuartzExecutor:
-    """Steers the macOS cursor toward the detected head's absolute position.
+    """Steers the macOS cursor directly toward the detected head.
 
-    The server returns a PID delta (`dx, dy`) computed as if moving the mouse
-    will pan the camera and bring the head back to the ROI center — the FPS
-    aimbot model. That assumption does **not** hold on a static-ROI desktop
-    capture: moving the OS cursor never changes the next captured frame, so
-    the PID error never closes and the cursor drifts indefinitely.
+    Whenever the server reports `keypoint_valid=True` we lock onto the
+    measured `head_x/head_y`. When the keypoint drops out for a few frames
+    we coast on `predicted_x/predicted_y` (Kalman one-step-ahead), but only
+    while the last fresh measurement is younger than `max_predict_age_ms`
+    — after that the executor halts rather than drift on stale state.
 
-    Instead, when the server reports a valid head keypoint we resolve it to
-    an *absolute* screen point and step the cursor toward it within the
-    configured per-frame clamp / rate-limit / deadzone. The loop converges as
-    soon as the cursor reaches the head and stays put while the head holds.
+    There is no velocity / acceleration state. Each frame closes as much
+    of the screen-pixel error as the burst clamp and rate budget allow.
     """
 
     def __init__(self, limits: ExecutorLimits | None = None) -> None:
@@ -81,7 +88,8 @@ class QuartzExecutor:
 
         self.quartz = Quartz
         self.limits = limits or ExecutorLimits()
-        self._motion = _MotionState()
+        self._last_apply_ts_s: Optional[float] = None
+        self._last_keypoint_ts_s: Optional[float] = None
         self._aim_ctx: Optional[AimContext] = None
 
     def set_aim_context(self, ctx: AimContext) -> None:
@@ -94,21 +102,32 @@ class QuartzExecutor:
         if ctx is None or ctx.scale <= 0:
             return
 
-        target = _resolve_target_point(control, ctx)
-        if target is None:
+        now = time.perf_counter()
+        resolved, self._last_keypoint_ts_s = _resolve_target_point(
+            control, ctx, now, self._last_keypoint_ts_s, self.limits.max_predict_age_ms
+        )
+        if resolved is None:
             return
-        _sync_target_identity(self._motion, control)
-        target_pt_x, target_pt_y = target
+        target_pt_x, target_pt_y = resolved
 
         event = self.quartz.CGEventCreate(None)
         location = self.quartz.CGEventGetLocation(event)
         dx = target_pt_x - location.x
         dy = target_pt_y - location.y
 
-        now = time.perf_counter()
-        dt = _motion_dt(self._motion, now)
-        dx, dy = _shape_step(dx, dy, dt, self.limits, self._motion)
-        self._motion.last_apply_ts_s = now
+        dx = max(-self.limits.max_dx, min(self.limits.max_dx, dx))
+        dy = max(-self.limits.max_dy, min(self.limits.max_dy, dy))
+        if abs(dx) < self.limits.deadzone_px:
+            dx = 0.0
+        if abs(dy) < self.limits.deadzone_px:
+            dy = 0.0
+
+        if self._last_apply_ts_s is not None:
+            dt = max(1e-3, now - self._last_apply_ts_s)
+            cap = self.limits.max_rate_px_per_s * dt
+            dx = max(-cap, min(cap, dx))
+            dy = max(-cap, min(cap, dy))
+        self._last_apply_ts_s = now
 
         if dx == 0.0 and dy == 0.0:
             return
@@ -122,94 +141,38 @@ class QuartzExecutor:
         self.quartz.CGEventPost(self.quartz.kCGHIDEventTap, move)
 
     def stop(self) -> None:
-        _reset_motion(self._motion)
+        self._last_apply_ts_s = None
+        self._last_keypoint_ts_s = None
 
 
 def _resolve_target_point(
     control: ControlPacket,
     ctx: AimContext,
-) -> Optional[tuple[float, float]]:
-    if control.prediction_valid:
-        target_x = control.predicted_x
-        target_y = control.predicted_y
-    elif control.keypoint_valid:
-        target_x = control.head_x
-        target_y = control.head_y
-    else:
-        return None
-    return ((ctx.roi_x + target_x) / ctx.scale, (ctx.roi_y + target_y) / ctx.scale)
+    now_s: float,
+    last_keypoint_ts_s: Optional[float],
+    max_predict_age_ms: float,
+) -> tuple[Optional[tuple[float, float]], Optional[float]]:
+    """Pick the control point and update the freshness anchor.
 
+    Priority is deliberate: a fresh `keypoint_valid` measurement ALWAYS
+    beats any prediction the server emitted. Predictions are accepted
+    only when the keypoint is missing AND the last accepted measurement
+    is within `max_predict_age_ms`; older than that, return None so the
+    caller halts the cursor instead of dragging it along stale Kalman
+    velocity.
 
-def _sync_target_identity(state: _MotionState, control: ControlPacket) -> None:
-    target_id = control.track_id if control.track_id > 0 else control.target_id
-    if state.target_id is not None and target_id != state.target_id:
-        _reset_motion(state)
-    state.target_id = target_id
-
-
-def _motion_dt(state: _MotionState, now_s: float) -> float:
-    if state.last_apply_ts_s is None:
-        return 1.0 / 60.0
-    return max(1e-3, min(0.05, now_s - state.last_apply_ts_s))
-
-
-def _shape_step(
-    error_x: float,
-    error_y: float,
-    dt_s: float,
-    limits: ExecutorLimits,
-    state: _MotionState,
-) -> tuple[float, float]:
-    error_x = 0.0 if abs(error_x) <= limits.deadzone_px else error_x
-    error_y = 0.0 if abs(error_y) <= limits.deadzone_px else error_y
-
-    step_x, state.velocity_x = _axis_step(
-        error_x, dt_s, state.velocity_x, limits.max_dx, limits
-    )
-    step_y, state.velocity_y = _axis_step(
-        error_y, dt_s, state.velocity_y, limits.max_dy, limits
-    )
-    return step_x, step_y
-
-
-def _axis_step(
-    error: float,
-    dt_s: float,
-    velocity: float,
-    burst_limit: float,
-    limits: ExecutorLimits,
-) -> tuple[float, float]:
-    if error == 0.0:
-        return 0.0, 0.0
-
-    follow_time = max(1e-3, limits.follow_time_s)
-    desired_velocity = _clamp(
-        error / follow_time,
-        -limits.max_rate_px_per_s,
-        limits.max_rate_px_per_s,
-    )
-    accel_cap = max(0.0, limits.max_accel_px_per_s2) * dt_s
-    velocity = _approach(velocity, desired_velocity, accel_cap)
-    step = _clamp(velocity * dt_s, -burst_limit, burst_limit)
-    if abs(step) > abs(error):
-        return error, 0.0
-    if dt_s > 0.0:
-        velocity = step / dt_s
-    return step, velocity
-
-
-def _reset_motion(state: _MotionState) -> None:
-    state.velocity_x = 0.0
-    state.velocity_y = 0.0
-    state.last_apply_ts_s = None
-    state.target_id = None
-
-
-def _approach(value: float, target: float, max_delta: float) -> float:
-    if value < target:
-        return min(value + max_delta, target)
-    return max(value - max_delta, target)
-
-
-def _clamp(value: float, low: float, high: float) -> float:
-    return max(low, min(high, value))
+    Returns (resolved_screen_xy_or_None, updated_last_keypoint_ts_s).
+    """
+    if control.keypoint_valid:
+        screen_x = (ctx.roi_x + control.head_x) / ctx.scale
+        screen_y = (ctx.roi_y + control.head_y) / ctx.scale
+        return (screen_x, screen_y), now_s
+    if (
+        control.prediction_valid
+        and last_keypoint_ts_s is not None
+        and (now_s - last_keypoint_ts_s) * 1000.0 <= max_predict_age_ms
+    ):
+        screen_x = (ctx.roi_x + control.predicted_x) / ctx.scale
+        screen_y = (ctx.roi_y + control.predicted_y) / ctx.scale
+        return (screen_x, screen_y), last_keypoint_ts_s
+    return None, last_keypoint_ts_s
