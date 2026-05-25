@@ -31,18 +31,24 @@ quic:
   max_datagram_size: 1100
 
 executor:
-  type: dry_run              # dry_run | quartz. 'hid' = placeholder.
-  # Instant-lock defaults: each frame closes as much of the on-screen error
-  # as the per-frame burst (max_dx/dy) and the long-term px/s budget
-  # (max_rate_px_per_s) permit. No velocity/acceleration smoothing — the
-  # tracking target is fast and short-lived, response time is the priority.
-  # max_predict_age_ms bounds how long the executor will coast on Kalman
-  # predicted points after the last real keypoint; past it the cursor
-  # halts rather than drift along a stale trajectory.
+  type: dry_run              # dry_run | cxx. 'cxx' calls mac-app-C++/C++_executor.
+  # The C++ executor applies the server's dx/dy directly, then enforces
+  # per-frame burst clamps, deadzone, and long-term px/s rate limiting before
+  # converting native screenshot pixels to Quartz points and posting a macOS
+  # mouse event.
   max_dx: 256.0
   max_dy: 256.0
   max_rate_px_per_s: 18000.0
   deadzone_px: 1.0
+  # Aimmy-inspired movement shaping. Defaults preserve raw server dx/dy.
+  # movement_path: direct | linear | exponential | adaptive
+  movement_path: direct
+  movement_strength: 1.0        # 1.0 = full raw dx/dy; lower values soften non-direct paths
+  exponential_power: 2.0
+  adaptive_threshold_px: 100.0
+  ema_smoothing: false
+  ema_alpha: 0.5                # higher = follows new dx/dy faster
+  # Kept for CLI/config compatibility; prediction gating remains server-side.
   max_predict_age_ms: 40.0
   watchdog_ms: 100.0
   max_control_age_ms: 120.0

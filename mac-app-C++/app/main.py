@@ -22,7 +22,7 @@ def _resolve_path(value: Optional[str], config_path: Optional[str]) -> Optional[
     if not config_path:
         return value
     return os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(config_path)), value))
-from .executor import AimContext, DryRunExecutor, ExecutorLimits, QuartzExecutor
+from .executor import AimContext, CxxExecutor, DryRunExecutor, ExecutorLimits
 from .protocol import ControlPacket, now_ns
 from .transport import TcpClient, UdpClient
 
@@ -90,15 +90,30 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fps", type=float)
     parser.add_argument("--jpeg-quality", type=int)
     parser.add_argument("--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"))
-    parser.add_argument("--execute", action="store_true", default=None, help="move the mouse with Quartz")
-    parser.add_argument("--no-execute", action="store_true", help="force dry-run even if config enables Quartz")
+    parser.add_argument("--execute", action="store_true", default=None, help="move the mouse with the C++ executor")
+    parser.add_argument("--no-execute", action="store_true", help="force dry-run even if config enables the C++ executor")
     parser.add_argument("--max-dx", type=float)
     parser.add_argument("--max-dy", type=float)
     parser.add_argument("--max-rate", type=float, help="px/s rate limit")
     parser.add_argument(
+        "--movement-path",
+        choices=("direct", "linear", "exponential", "adaptive"),
+        help="native executor movement shaping mode",
+    )
+    parser.add_argument(
+        "--movement-strength",
+        type=float,
+        help="movement multiplier for non-direct paths; 1.0 preserves raw dx/dy",
+    )
+    parser.add_argument("--exponential-power", type=float)
+    parser.add_argument("--adaptive-threshold-px", type=float)
+    parser.add_argument("--ema-smoothing", action="store_true", default=None)
+    parser.add_argument("--no-ema-smoothing", action="store_true")
+    parser.add_argument("--ema-alpha", type=float)
+    parser.add_argument(
         "--max-predict-age-ms",
         type=float,
-        help="max age of last keypoint before predicted_x/y is abandoned and cursor halts",
+        help="kept for config compatibility; prediction gating remains server-side",
     )
     parser.add_argument("--watchdog-ms", type=float)
     parser.add_argument("--max-control-age-ms", type=float)
@@ -116,9 +131,15 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     if codec not in (None, "jpeg"):
         print(f"[config] encode.codec={codec!r} is not implemented; using JPEG")
     executor_type = cfg_get(config, "executor.type", "dry_run")
-    if executor_type not in (None, "dry_run", "quartz"):
+    if executor_type not in (None, "dry_run", "cxx", "cpp", "quartz"):
         print(f"[config] executor.type={executor_type!r} is not implemented; using dry-run")
-    execute_from_config = executor_type == "quartz"
+    execute_from_config = executor_type in ("cxx", "cpp", "quartz")
+    movement_path = str(
+        cfg_resolve(raw.movement_path, config, "executor.movement_path", "direct")
+    ).lower()
+    if movement_path not in ("direct", "linear", "exponential", "adaptive"):
+        print(f"[config] executor.movement_path={movement_path!r} is not implemented; using direct")
+        movement_path = "direct"
 
     return argparse.Namespace(
         config=raw.config,
@@ -134,6 +155,22 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         max_dy=float(cfg_resolve(raw.max_dy, config, "executor.max_dy", 256.0)),
         max_rate=float(cfg_resolve(raw.max_rate, config, "executor.max_rate_px_per_s", 18000.0)),
         deadzone_px=float(cfg_get(config, "executor.deadzone_px", 1.0)),
+        movement_path=movement_path,
+        movement_strength=float(
+            cfg_resolve(raw.movement_strength, config, "executor.movement_strength", 1.0)
+        ),
+        exponential_power=float(
+            cfg_resolve(raw.exponential_power, config, "executor.exponential_power", 2.0)
+        ),
+        adaptive_threshold_px=float(
+            cfg_resolve(raw.adaptive_threshold_px, config, "executor.adaptive_threshold_px", 100.0)
+        ),
+        ema_smoothing=bool(
+            False if raw.no_ema_smoothing else cfg_resolve(
+                raw.ema_smoothing, config, "executor.ema_smoothing", False
+            )
+        ),
+        ema_alpha=float(cfg_resolve(raw.ema_alpha, config, "executor.ema_alpha", 0.5)),
         max_predict_age_ms=float(
             cfg_resolve(raw.max_predict_age_ms, config, "executor.max_predict_age_ms", 40.0)
         ),
@@ -170,8 +207,14 @@ def main() -> None:
         max_rate_px_per_s=args.max_rate,
         deadzone_px=args.deadzone_px,
         max_predict_age_ms=args.max_predict_age_ms,
+        movement_path=args.movement_path,
+        movement_strength=args.movement_strength,
+        exponential_power=args.exponential_power,
+        adaptive_threshold_px=args.adaptive_threshold_px,
+        ema_smoothing=args.ema_smoothing,
+        ema_alpha=args.ema_alpha,
     )
-    executor = QuartzExecutor(limits) if args.execute else DryRunExecutor()
+    executor = CxxExecutor(limits) if args.execute else DryRunExecutor()
     metrics = MetricsRegistry(CLIENT_METRICS)
     frame_period = 1.0 / max(args.fps, 1.0)
     last_applied_frame = -1
@@ -181,16 +224,15 @@ def main() -> None:
     transport.start()
     print(
         f"mac client → {args.server}:{args.video_port} "
-        f"({args.protocol}, {'execute' if args.execute else 'dry-run'})"
+        f"({args.protocol}, {'execute-c++' if args.execute else 'dry-run'})"
     )
     try:
         while True:
             loop_start = time.perf_counter()
             packet = capture.capture()
-            # head_x/head_y in the control reply live in the captured ROI's
-            # native-pixel space (origin at ROI top-left). The executor needs
-            # this offset + display scale to resolve them to absolute screen
-            # points before steering the cursor.
+            # Server dx/dy is expressed in the captured frame's native pixels.
+            # The C++ executor needs the display scale to convert it to Quartz
+            # points before posting the mouse event.
             executor.set_aim_context(
                 AimContext(roi_x=float(packet.roi_x), roi_y=float(packet.roi_y), scale=capture.scale)
             )
@@ -245,6 +287,9 @@ def main() -> None:
         print("stopping mac client")
     finally:
         transport.close()
+        close_executor = getattr(executor, "close", None)
+        if close_executor is not None:
+            close_executor()
 
 
 def _why_stop(control: ControlPacket, now_ns_value: int, max_age_ms: float) -> Optional[str]:
