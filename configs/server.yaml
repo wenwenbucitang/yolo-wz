@@ -56,6 +56,15 @@ pose:
   # applies as a floor for short dt).
   filter_reject_reset_after: 3
   max_target_speed_px_per_s: 30000.0
+  # Minimum number of COCO head keypoints that must clear min_keypoint_conf
+  # for a frame's head measurement to be accepted by KeypointFilter. The
+  # head_selector now reports confidence as the AVERAGE of valid head-point
+  # scores (sum_w / valid_count), so a single high-confidence nose can clear
+  # min_head_conf=0.35 on its own. 1 = accept lone nose / lone ear and let
+  # the filter's jump gate + ByteTrack continuity do the rest. Raise to 2+
+  # for multi-point confirmation in deployments where false-positive heads
+  # are more painful than dropped frames.
+  min_visible_head_keypoints: 1
 
 tracker:
   type: bytetrack            # 'bytetrack' = two-stage ByteTrack-style tracker; 'iou' keeps old fallback.

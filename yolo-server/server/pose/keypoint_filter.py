@@ -10,6 +10,16 @@ from .head_selector import HeadPoint
 @dataclass(slots=True)
 class KeypointFilterConfig:
     min_head_conf: float = 0.35
+    # "Completeness" gate, decoupled from min_head_conf. head_selector now
+    # reports confidence as the AVERAGE of valid head-keypoint scores
+    # (sum_w / valid_count) so a single visible nose at 0.95 can pass the
+    # confidence floor; this counter is what gates "must see at least N
+    # head points at all". Default 1 = accept lone nose / lone ear; raise
+    # to 2+ if a deployment wants multi-point confirmation. Was implicitly
+    # ≈2 before the head_confidence口径改动 (sum_w/5 needed two ~0.9 points
+    # to clear 0.35), which dropped a lot of valid single-nose frames into
+    # keypoint_filter_rejected_count.
+    min_visible_head_keypoints: int = 1
     # Jump gate is intentionally loose: this stack is optimised for
     # instant lock-on to fast-moving targets, so legitimate big jumps
     # (sudden appearance, large camera pan, very fast lateral motion)
@@ -53,6 +63,8 @@ class KeypointFilter:
 
     def accept(self, head: HeadPoint, ts_s: float) -> bool:
         if not head.valid or head.confidence < self.config.min_head_conf:
+            return False
+        if head.valid_count < self.config.min_visible_head_keypoints:
             return False
         if self._last_x is not None and self._last_ts_s is not None:
             dt = ts_s - self._last_ts_s

@@ -54,6 +54,16 @@ METRIC_SPECS: tuple[StatSpec, ...] = (
     StatSpec("keypoint_missing_count", "count"),
     StatSpec("track_id_switch_count", "count"),
     StatSpec("keypoint_filter_rejected_count", "count"),
+    # Frames where the active track_id was kept alive across a momentary
+    # tracker dropout (lost_count > 0 but still in track_buffer). Climbs
+    # whenever the head was briefly invisible without the pipeline
+    # switching targets — the lock-on equivalent of "we held the bead".
+    StatSpec("track_lock_held_count", "count"),
+    # Frames where keypoint_valid=False but the pipeline still emitted
+    # mode=track + valid=true using the Kalman-ahead prediction. Each
+    # one is a stop-event the client did NOT see (the per-frame "valid=
+    # false → executor.stop()" stutter the new control loop fixes).
+    StatSpec("prediction_hold_count", "count"),
 )
 # Back-compat alias for any caller still importing the bare-string tuple.
 METRIC_NAMES = METRIC_SPECS
@@ -118,7 +128,7 @@ class InferencePipeline:
         # tracker just copies it through. Surface a small constant so the
         # metric exists end-to-end (real cost lives inside the detector).
         head_select_start = now_ns()
-        target = self._select_target(tracks)
+        target, has_fresh_detection = self._select_target_with_lock(tracks)
         head_select_end = now_ns()
 
         # aim center: ROI center if present, else frame center.
@@ -143,24 +153,46 @@ class InferencePipeline:
         predicted_vx = 0.0
         predicted_vy = 0.0
 
-        if target is None or not target.keypoint_valid:
-            # No usable head this frame → step toward lost; Kalman keeps
-            # predicting but is not updated.
+        if target is None:
+            # No active lock AND nothing new to grab onto — step toward lost.
+            # Kalman keeps state if it had any; the output branch below
+            # decides whether the cursor still coasts on the prediction.
             self._consecutive_lost += 1
-            if target is not None and not target.keypoint_valid:
-                self.metrics.increment("keypoint_missing_count")
-            confidence = target.confidence if target is not None else 0.0
-            target_id = (target.track_id if target is not None else self._active_target_id) or -1
-            if target is not None:
-                self._active_target_id = target.track_id
+        elif not has_fresh_detection:
+            # Active target lock survived this frame's tracker dropout
+            # (lost_count > 0 but still within track_buffer). Do NOT
+            # reset Kalman / PID / filter and do NOT switch active id —
+            # the whole point of the lock is to absorb brief dropouts.
+            # We still tick _consecutive_lost so the lost_after_frames
+            # ceiling applies, but the cursor will be held by the
+            # prediction branch below rather than going to mode=lost
+            # on the very next frame.
+            #
+            # Counter discipline: `track_lock_held_count` covers this
+            # case exclusively. We deliberately do NOT also bump
+            # `keypoint_missing_count` here — that counter is now
+            # scoped to "tracker matched a fresh bbox but the detector
+            # gave us no usable head", which is a different fault
+            # mode (likely model / head_selector issue) than "no
+            # fresh detection at all this frame". Splitting them keeps
+            # dashboards comparable before/after this change.
+            self._consecutive_lost += 1
+            self.metrics.increment("track_lock_held_count")
+            target_id = target.track_id
+            confidence = target.confidence
         else:
-            # Track present and carries a head — feed the filter / Kalman.
-            # Detect track-id switch BEFORE handing the measurement to the
-            # filter / Kalman: otherwise the new track's first head would be
-            # judged against the previous person's last position (and almost
-            # certainly rejected as a jump) and Kalman.update would treat the
-            # measurement as a continuation of an unrelated trajectory.
-            if self._active_target_id is not None and target.track_id != self._active_target_id:
+            # Fresh detection. Either the active id matched in this
+            # frame's tracks, or main_target picked a new lead. Detect
+            # track-id switch BEFORE handing the measurement to the
+            # filter / Kalman: otherwise the new track's first head would
+            # be judged against the previous person's last position (and
+            # almost certainly rejected as a jump) and Kalman.update would
+            # treat the measurement as a continuation of an unrelated
+            # trajectory.
+            if (
+                self._active_target_id is not None
+                and target.track_id != self._active_target_id
+            ):
                 self.metrics.increment("track_id_switch_count")
                 self.estimator.reset()
                 self.keypoint_filter.reset()
@@ -168,74 +200,110 @@ class InferencePipeline:
                 self._consecutive_filter_reject = 0
                 self._last_head_xy = None
             self._active_target_id = target.track_id
-
-            ts_s = packet.timestamp_capture_ns / 1e9
-            if self.keypoint_filter.accept(
-                _as_head_point(target.head_x, target.head_y, target.head_confidence),
-                ts_s,
-            ):
-                self.estimator.update(target.head_x, target.head_y, ts_s)
-                self._consecutive_lost = 0
-                self._consecutive_filter_reject = 0
-                head_x = target.head_x
-                head_y = target.head_y
-                head_conf = target.head_confidence
-                keypoint_valid = True
-            else:
-                # Sample rejected — the track is still alive, just don't trust
-                # this one measurement. Do NOT advance _consecutive_lost: that
-                # would mistake a few fast-motion outliers for losing the
-                # target. After filter_reject_reset_after consecutive rejects
-                # we reset Kalman/filter/PID so the next accepted sample
-                # re-locks rather than coasting on stale state.
-                self._consecutive_filter_reject += 1
-                self.metrics.increment("keypoint_filter_rejected_count")
-                if self._consecutive_filter_reject >= self.config.filter_reject_reset_after:
-                    self.estimator.reset()
-                    self.keypoint_filter.reset()
-                    self.controller.reset()
-                    self._consecutive_filter_reject = 0
-                    self._last_head_xy = None
             target_id = target.track_id
             confidence = target.confidence
+
+            if not target.keypoint_valid:
+                # bbox refreshed but no usable head keypoints — same as
+                # "missing head" for lost counting, but the active id and
+                # Kalman state both stay intact for next frame.
+                self._consecutive_lost += 1
+                self.metrics.increment("keypoint_missing_count")
+            else:
+                ts_s = packet.timestamp_capture_ns / 1e9
+                if self.keypoint_filter.accept(
+                    _as_head_point(target.head_x, target.head_y, target.head_confidence),
+                    ts_s,
+                ):
+                    self.estimator.update(target.head_x, target.head_y, ts_s)
+                    self._consecutive_lost = 0
+                    self._consecutive_filter_reject = 0
+                    head_x = target.head_x
+                    head_y = target.head_y
+                    head_conf = target.head_confidence
+                    keypoint_valid = True
+                else:
+                    # Sample rejected — the track is still alive, just don't
+                    # trust this one measurement. Do NOT advance
+                    # _consecutive_lost: that would mistake a few fast-motion
+                    # outliers for losing the target. After
+                    # filter_reject_reset_after consecutive rejects we reset
+                    # Kalman/filter/PID so the next accepted sample re-locks
+                    # rather than coasting on stale state.
+                    self._consecutive_filter_reject += 1
+                    self.metrics.increment("keypoint_filter_rejected_count")
+                    if (
+                        self._consecutive_filter_reject
+                        >= self.config.filter_reject_reset_after
+                    ):
+                        self.estimator.reset()
+                        self.keypoint_filter.reset()
+                        self.controller.reset()
+                        self._consecutive_filter_reject = 0
+                        self._last_head_xy = None
 
             if keypoint_valid and self._last_head_xy is not None:
                 dx_px = head_x - self._last_head_xy[0]
                 dy_px = head_y - self._last_head_xy[1]
-                self.metrics.record_value("head_jump_px", (dx_px * dx_px + dy_px * dy_px) ** 0.5)
+                self.metrics.record_value(
+                    "head_jump_px", (dx_px * dx_px + dy_px * dy_px) ** 0.5
+                )
             if keypoint_valid:
                 self._last_head_xy = (head_x, head_y)
 
-        # prediction_valid is the *fallback* control surface for brief
-        # keypoint loss only. On frames where keypoint_valid=True we leave
-        # prediction_valid=False so the client unambiguously locks onto the
-        # measured head (no "which one wins" branch). Kalman still has fresh
-        # state from the just-accepted measurement, ready for the next frame
-        # if that one drops out.
-        ahead = self.estimator.predict_ahead(self.config.latency_compensation_ms / 1000.0)
-        if (
-            not keypoint_valid
-            and self.estimator.has_state
-            and self._consecutive_lost < self.config.lost_after_frames
-        ):
-            prediction_valid = True
-            predicted_x = ahead.x
-            predicted_y = ahead.y
-            predicted_vx = ahead.vx
-            predicted_vy = ahead.vy
+        # Kalman one-shot predict-ahead. Used for two output paths:
+        #   (a) measured-frame: PID error fed with predicted-ahead head
+        #       (latency compensation), exactly the existing behaviour.
+        #   (b) prediction-hold: keypoint missing, filter-rejected, or
+        #       active-lock held without a fresh detection — PID still
+        #       steps on Kalman state so the cursor coasts smoothly
+        #       instead of stuttering.
+        #
+        # NOTE on what actually fixed the stutter: the *old* output
+        # block already emitted mode=track + valid=true on a single
+        # missing-keypoint frame whenever has_state was True. The user-
+        # visible "valid=false → executor.stop" was driven by paths
+        # that knocked has_state back to False:
+        #   - filter_reject_reset_after consecutive rejects → reset
+        #     Kalman → next frame has_state=False → mode=lost.
+        #   - active track temporarily disappears from update()'s
+        #     output → _select_target falls through to main_target →
+        #     track switch reset → same cascade.
+        # The load-bearing fixes are upstream of this block — the
+        # head_confidence sum_w/valid_count口径 cuts filter rejects,
+        # and _select_target_with_lock + tracker.get_track stops the
+        # spurious track switches. This branch is the conservative
+        # backstop: even if has_state is unexpectedly True with no
+        # current measurement, we still walk the cursor.
+        ahead = self.estimator.predict_ahead(
+            self.config.latency_compensation_ms / 1000.0
+        )
 
-        if self._consecutive_lost >= self.config.lost_after_frames:
+        kalman_has_state = self.estimator.has_state
+        within_lost = self._consecutive_lost < self.config.lost_after_frames
+
+        if not within_lost or not kalman_has_state:
+            # Either out of patience (no head for lost_after_frames) or
+            # never locked on in the first place — stop output cleanly.
             self.controller.reset()
             mode = "lost"
             pid_step = PidStep(0.0, 0.0, 0.0, 0.0)
         else:
-            if self.estimator.has_state:
-                pid_step = self.controller.step(ahead.x, ahead.y, aim_x, aim_y)
-            else:
-                # No prior Kalman state — emit zero step instead of pulling
-                # the cursor toward ROI origin.
-                pid_step = PidStep(0.0, 0.0, 0.0, 0.0)
-            mode = "track" if (target is not None or self.estimator.has_state) else "lost"
+            pid_step = self.controller.step(ahead.x, ahead.y, aim_x, aim_y)
+            mode = "track"
+            if not keypoint_valid:
+                # Server is holding the cursor on the predicted head this
+                # frame. Surface it both as a counter (so the new "no per-
+                # frame stop" behaviour shows up in metrics) and via the
+                # existing prediction_valid bit on the packet (diagnostic
+                # for client-side dashboards; control logic does NOT branch
+                # on it — valid=true is enough to keep executing).
+                self.metrics.increment("prediction_hold_count")
+                prediction_valid = True
+                predicted_x = ahead.x
+                predicted_y = ahead.y
+                predicted_vx = ahead.vx
+                predicted_vy = ahead.vy
 
         control_end = now_ns()
         send_ns = control_end
@@ -288,16 +356,59 @@ class InferencePipeline:
             predicted_vy=predicted_vy,
         )
 
-    def _select_target(self, tracks: list[Track]) -> Optional[Track]:
-        if not tracks:
-            return None
+    def _select_target_with_lock(
+        self, tracks: list[Track]
+    ) -> tuple[Optional[Track], bool]:
+        """Pick this frame's target and report whether it has a fresh detection.
+
+        Returns ``(target, has_fresh_detection)``:
+
+          - ``(Track, True)`` — active id matched in this frame's ``tracks``
+            (a brand-new detection arrived), or no active id existed yet
+            and ``main_target`` picked a new lead. Caller will (re)set the
+            active id and feed the measurement into Kalman/filter/PID.
+          - ``(Track, False)`` — active id was NOT in this frame's tracks
+            list, but the tracker still has it buffered within
+            ``track_buffer`` (``lost_count > 0``). The caller MUST NOT
+            switch active id or reset state; this is the "hold the bead
+            through a momentary dropout" path that prevents target
+            ID-flips on every transient keypoint loss. Carried Track
+            fields (head_x/head_y/keypoint_valid) reflect the LAST
+            observed values and must not be treated as a fresh measurement.
+          - ``(None, False)`` — no active id (or it's been evicted from the
+            buffer entirely) AND ``main_target`` found nothing to lock on.
+
+        Acceptance for the active-id lock: a prior reviewer flagged that
+        the older ``_select_target`` returned the active track only when
+        it appeared in this frame's ``tracks`` (``lost_count == 0`` filter
+        in ``Tracker.update``). One dropped frame on the active track and
+        we'd fall through to ``main_target`` and switch targets — the
+        direct cause of ``track_id_switch_count`` climbing under brief
+        occlusion. This method asks the tracker via ``get_track`` instead,
+        which still respects ``track_buffer`` for eviction.
+        """
         if self._active_target_id is not None:
             for track in tracks:
                 if track.track_id == self._active_target_id:
-                    return track
-        return self.tracker.main_target(
+                    return track, True
+            buffered = self.tracker.get_track(self._active_target_id)
+            if buffered is not None:
+                return buffered, False
+            # Active id has been fully evicted from track_buffer. Do NOT
+            # clear self._active_target_id here — the run() track-switch
+            # check needs the stale id to compare against whatever
+            # main_target picks next, so it can fire the Kalman / PID /
+            # filter reset. Without that reset, the first frame after a
+            # new acquisition would feed Kalman a measurement on top of
+            # the previous target's stale state and the PID would step
+            # at its output_limit on frame one. The id is overwritten
+            # by run() once a fresh main_target choice is committed.
+        candidate = self.tracker.main_target(
             [t for t in tracks if t.confidence >= self.config.min_box_confidence]
         )
+        if candidate is None:
+            return None, False
+        return candidate, True
 
 
 def _as_head_point(x: float, y: float, conf: float):

@@ -60,6 +60,17 @@ class Tracker(Protocol):
     def main_target(self, tracks: list[Track]) -> Optional[Track]:
         ...
 
+    def get_track(self, track_id: int) -> Optional[Track]:
+        """Return the buffered Track with this id, regardless of lost_count.
+
+        update() only returns tracks with lost_count==0 — fine for "what
+        am I seeing this frame", but the pipeline also needs to ask "is
+        my locked target still alive within track_buffer?" so it doesn't
+        switch targets the instant the active one drops a single frame.
+        Returns None once the tracker has fully evicted the id.
+        """
+        ...
+
 
 class IouTracker:
     """Minimal IoU + greedy-assignment tracker.
@@ -121,6 +132,9 @@ class IouTracker:
         if not tracks:
             return None
         return max(tracks, key=lambda t: (t.hits, t.confidence))
+
+    def get_track(self, track_id: int) -> Optional[Track]:
+        return self._tracks.get(track_id)
 
     def _absorb(self, tid: int, det: PoseDetection) -> None:
         track = self._tracks[tid]
@@ -255,6 +269,9 @@ class ByteTracker:
         if not tracks:
             return None
         return max(tracks, key=lambda t: (t.hits, t.confidence))
+
+    def get_track(self, track_id: int) -> Optional[Track]:
+        return self._tracks.get(track_id)
 
     def _associate(
         self,

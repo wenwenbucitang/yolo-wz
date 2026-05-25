@@ -25,11 +25,15 @@ def select_head(
     """Confidence-weighted center of the head keypoints.
 
     Returns None when none of the configured head keypoints pass
-    `min_keypoint_conf`. The reported `confidence` is the sum of valid
-    head-point confidences normalized by the number of configured head
-    indices (so a single nose @ 1.0 with the rest missing → 0.2,
-    while all five @ 1.0 → 1.0). Callers can additionally gate on
-    `min_head_conf` to require multiple visible points.
+    `min_keypoint_conf`. The reported `confidence` is the AVERAGE of the
+    per-keypoint confidences that passed `min_keypoint_conf` (i.e.
+    `sum_w / valid_count`, not `sum_w / len(head_indices)`). With this
+    contract, a single visible nose @ 0.95 yields head_confidence ≈ 0.95
+    instead of 0.19 — eyes/ears being absent should not be read as
+    "low-quality head"; the per-keypoint floor already guarantees each
+    counted point is itself reliable. "How many head keypoints are
+    visible" is a separate signal, surfaced via `valid_count` and
+    enforced by `KeypointFilter.min_visible_head_keypoints`.
     """
     if not head_indices:
         return None
@@ -61,7 +65,7 @@ def select_head(
     return HeadPoint(
         x=sx / sum_w,
         y=sy / sum_w,
-        confidence=sum_w / float(len(head_indices)),
+        confidence=sum_w / float(valid_count),
         valid_count=valid_count,
         valid=True,
     )

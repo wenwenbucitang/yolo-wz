@@ -142,6 +142,9 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         max_target_speed_px_per_s=float(
             cfg_resolve(raw.max_target_speed, config, "pose.max_target_speed_px_per_s", 30000.0)
         ),
+        min_visible_head_keypoints=int(
+            cfg_get(config, "pose.min_visible_head_keypoints", 1)
+        ),
         imgsz=_resolve_imgsz(cfg_get(config, "model.input_size", 640)),
         kp_x=float(kp),
         kd_x=float(kd),
@@ -263,6 +266,7 @@ def main() -> None:
         keypoint_filter=KeypointFilter(
             KeypointFilterConfig(
                 min_head_conf=args.min_head_conf,
+                min_visible_head_keypoints=args.min_visible_head_keypoints,
                 max_target_speed_px_per_s=args.max_target_speed_px_per_s,
             )
         ),
