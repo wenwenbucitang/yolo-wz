@@ -1,0 +1,51 @@
+# Mac client config (zb1.txt §6 client.yaml shape).
+# Defaults match `python3 -m app.main` with no CLI args.
+
+capture:
+  platform: mac
+  method: imagegrab          # active. 'screencapturekit' = placeholder.
+  fps: 60.0
+  roi: null                  # [x, y, w, h] or null = full screen
+  keep_latest_only: true
+
+encode:
+  codec: jpeg                # only jpeg is wired in this build
+  jpeg_quality: 50
+  # Placeholders below — not honored. Use Stage-4 VideoToolbox integration later.
+  low_latency: true
+  b_frames: 0
+  bitrate: 8000000
+  gop: 30
+
+network:
+  protocol: quic             # quic | tcp | udp. QUIC is the default; requires the `quic:` block below.
+  server_ip: 117.50.215.38
+  video_port: 6006           # override with the public mapped port from AutoDL
+  control_port: 6006         # ignored in TCP/QUIC mode; controls return on same connection
+
+# QUIC client settings — honored only when network.protocol == "quic".
+quic:
+  ca_file: certs/server.pem      # 相对 YAML 目录，跟 server 同一套规则
+  server_name: 117.50.215.38      # 必须和证书的 SAN 一致
+  insecure: false
+  max_datagram_size: 1100
+
+executor:
+  type: dry_run              # dry_run | quartz. 'hid' = placeholder.
+  # Instant-lock defaults: each frame closes as much of the on-screen error
+  # as the per-frame burst (max_dx/dy) and the long-term px/s budget
+  # (max_rate_px_per_s) permit. No velocity/acceleration smoothing — the
+  # tracking target is fast and short-lived, response time is the priority.
+  # max_predict_age_ms bounds how long the executor will coast on Kalman
+  # predicted points after the last real keypoint; past it the cursor
+  # halts rather than drift along a stale trajectory.
+  max_dx: 256.0
+  max_dy: 256.0
+  max_rate_px_per_s: 18000.0
+  deadzone_px: 1.0
+  max_predict_age_ms: 40.0
+  watchdog_ms: 100.0
+  max_control_age_ms: 120.0
+
+metrics:
+  interval_s: 2.0
