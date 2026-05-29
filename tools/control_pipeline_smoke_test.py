@@ -410,6 +410,20 @@ def _test_pipeline_track_switch_resets_state() -> None:
             def main_target(self, tracks):
                 return tracks[0] if tracks else None
 
+            def get_track(self, _track_id):
+                # This fake keeps no track buffer: every update() emits one
+                # brand-new Track whose id we set externally. The real
+                # trackers' get_track answers "is my locked id still alive
+                # within track_buffer?"; _select_target_with_lock only calls
+                # it for an id that is NOT in the current frame's tracks. For
+                # this fake that means the active id has been replaced — i.e.
+                # fully evicted — so we return None. That forces the fall-
+                # through to main_target, which is exactly the track-switch
+                # (id 1 → 2) this test relies on to fire the Kalman/PID/filter
+                # reset. A non-None return would take the "hold the bead"
+                # path instead and the switch-reset assertions would fail.
+                return None
+
         tracker = _FakeTracker()
         pipeline = pipeline_mod.InferencePipeline(
             detector=detector_mod.NullDetector(),
