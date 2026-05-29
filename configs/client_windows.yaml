@@ -30,7 +30,7 @@ encode:
 
 network:
   protocol: quic             # quic | tcp | udp. QUIC is the default; requires the `quic:` block below.
-  server_ip: 117.50.44.64
+  server_ip: 117.50.213.46
   video_port: 6006           # override with the public mapped port from AutoDL
   control_port: 6006         # ignored in TCP/QUIC mode; controls return on same connection
 

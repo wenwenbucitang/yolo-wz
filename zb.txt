@@ -303,7 +303,7 @@ server依赖下载：
    python3 -m pip install -r requirements.txt
    apt-get install -y libgl1 libglib2.0-0
 
-生成证书：python3 tools/generate_quic_cert.py --out-dir configs/certs --san 117.50.215.38
+生成证书：python3 tools/generate_quic_cert.py --out-dir configs/certs --san 117.50.213.46
 
 
 
