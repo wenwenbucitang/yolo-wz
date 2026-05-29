@@ -83,6 +83,17 @@ Every stage timestamp the doc §9 requires is carried in the packet:
       on transition.
   - No control received: if silence > `watchdog_ms`, stop.
   - Periodic client-side metrics line (capture→send, end-to-end, etc.).
+- **win-app decoupling** — `win-app/app/main.py` splits the single loop into
+  two threads to cut control→cursor latency on a lag-dominated link: a capture
+  thread (capture → send, paced by `app/pacing.py:FramePacer` on an absolute
+  schedule, so scheduling error doesn't accumulate into drift) and a
+  `control-exec` thread that blocks on `transport.get_control(timeout)` and
+  applies the latest packet the instant it arrives instead of waiting out the
+  rest of the capture period. The executor is owned solely by the control-exec
+  thread (its rate-limit/freshness state stays single-threaded); the capture
+  thread only publishes the aim context (an atomic ref write; ROI is constant
+  per session). The apply-once dedup, `_why_stop`, and watchdog logic live in
+  `ControlLoop.tick`. mac-app still uses the single-threaded loop above.
 
 ## Common modules (byte-identical across the three packages)
 

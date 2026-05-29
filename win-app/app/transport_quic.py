@@ -138,6 +138,13 @@ class QuicClient:
     def pop_control(self) -> Optional[ControlPacket]:
         return self._control_slot.get(timeout=0.0)
 
+    def get_control(self, timeout: float) -> Optional[ControlPacket]:
+        """Block up to `timeout` seconds for the next control packet (latest
+        wins), waking the instant one arrives. Returns None on timeout. Used by
+        the decoupled control/execute thread so cursor updates react on packet
+        arrival instead of waiting for the next capture iteration."""
+        return self._control_slot.get(timeout=timeout)
+
     @property
     def last_control_ts_ns(self) -> int:
         return self._last_control_ts_ns

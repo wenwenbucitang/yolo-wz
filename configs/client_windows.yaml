@@ -13,6 +13,11 @@ capture:
   fps: 60.0
   roi: null                  # [x, y, w, h] or null = centered 640x640 ROI
   keep_latest_only: true     # informational
+  # Opt-in WinMM global timer tick (ms) for the capture pacer. 0 = leave the OS
+  # tick alone (default). Usually unnecessary: Python 3.11+ already does
+  # high-resolution time.sleep on Windows, and the capture loop uses an
+  # absolute-schedule pacer regardless. Set 1 only if a VM shows coarse pacing.
+  timer_resolution_ms: 0
 
 encode:
   codec: jpeg                # only jpeg is wired in this build

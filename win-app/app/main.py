@@ -10,6 +10,7 @@ from typing import Callable, Optional, Sequence
 from .common import MetricsRegistry, cfg_get, cfg_resolve, load_yaml_config
 from .executor import AimContext, DryRunExecutor, ExecutorLimits, WindowsSendInputExecutor
 from .hotkey import is_pressed, parse_hotkey
+from .pacing import FramePacer, timer_resolution
 from .protocol import ControlPacket, now_ns
 from .transport import TcpClient, UdpClient
 
@@ -73,6 +74,10 @@ class RunConfig:
     capture_method: str = "dxgi"
     # Which DXGI output (monitor) the native backend duplicates; 0 = primary.
     capture_output_index: int = 0
+    # Opt-in WinMM global timer tick (ms) for the capture pacer. 0 = leave the
+    # OS tick alone. Usually unnecessary on Python 3.11+ (high-res sleep already);
+    # see app/pacing.py. The absolute-schedule pacer is always on regardless.
+    timer_resolution_ms: int = 0
     execute: bool = False
     max_dx: float = 256.0
     max_dy: float = 256.0
@@ -179,6 +184,7 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
         capture_output_index=int(
             cfg_resolve(raw.capture_output_index, config, "capture.output_index", 0)
         ),
+        timer_resolution_ms=int(cfg_get(config, "capture.timer_resolution_ms", 0)),
         execute=bool(raw.execute if raw.execute is not None else execute_from_config),
         max_dx=float(cfg_resolve(raw.max_dx, config, "executor.max_dx", 256.0)),
         max_dy=float(cfg_resolve(raw.max_dy, config, "executor.max_dy", 256.0)),
@@ -213,11 +219,21 @@ def run(
     stop_event: Optional[threading.Event] = None,
     log: LogFn = print,
 ) -> None:
-    """The capture → send → control → execute loop. Returns when stop_event
-    is set, on KeyboardInterrupt, or on fatal error.
+    """Capture→send and control→execute, on two decoupled threads.
+
+    Thread A (this thread): capture → encode → send, paced to `cfg.fps` by an
+    absolute-schedule `FramePacer`. Thread B (`control-exec`): blocks on the
+    transport for control packets and applies them to the executor the instant
+    they arrive, instead of waiting for the next capture iteration — which is
+    where control→cursor latency used to accrue (a packet landing just after a
+    poll waited out the rest of the period plus the next capture+encode+send).
+    The executor is owned exclusively by Thread B, so its rate-limit / freshness
+    state stays single-threaded; Thread A only publishes the aim context (an
+    atomic reference write, and the ROI is constant per session).
 
     All status messages go through `log` so the GUI can tail them; the CLI
-    just passes `print`. `stop_event` is checked once per loop iteration.
+    just passes `print`. Returns when stop_event is set, on KeyboardInterrupt,
+    or on fatal error.
     """
     from .capture import Roi, WindowsCapture
 
@@ -256,8 +272,6 @@ def run(
     executor = WindowsSendInputExecutor(limits) if cfg.execute else DryRunExecutor()
     metrics = MetricsRegistry(CLIENT_METRICS)
     frame_period = 1.0 / max(cfg.fps, 1.0)
-    last_applied_frame = -1
-    output_active = False
     next_metrics_log_s = time.perf_counter() + cfg.metrics_interval_s
 
     try:
@@ -265,7 +279,6 @@ def run(
     except ValueError as exc:
         log(f"[hotkey] {exc}")
         return
-    hotkey_held_prev = False
 
     transport.start()
     hotkey_desc = "always-on" if hotkey_vk is None else f"hold {cfg.hotkey} (vk=0x{hotkey_vk:02X})"
@@ -273,77 +286,60 @@ def run(
         f"windows client → {cfg.server}:{cfg.video_port} "
         f"({cfg.protocol}, {'execute' if cfg.execute else 'dry-run'}, {hotkey_desc})"
     )
+
+    # Thread B: consumes control packets and owns the executor.
+    control_loop = ControlLoop(
+        executor,
+        metrics,
+        max_control_age_ms=cfg.max_control_age_ms,
+        watchdog_ms=cfg.watchdog_ms,
+        log=log,
+        hotkey_logging=hotkey_vk is not None,
+    )
+    control_thread = threading.Thread(
+        target=_control_exec_loop,
+        args=(control_loop, transport, stop_event, hotkey_vk),
+        name="control-exec",
+        daemon=True,
+    )
+    control_thread.start()
+
+    pacer = FramePacer(frame_period)
     try:
-        while not stop_event.is_set():
-            loop_start = time.perf_counter()
-            packet = capture.capture()
-            # head_x/head_y in the control reply live in the captured ROI's
-            # pixel space (origin at ROI top-left). The executor needs this
-            # offset + display scale to resolve them to absolute screen pixels
-            # before steering the cursor.
-            executor.set_aim_context(
-                AimContext(roi_x=float(packet.roi_x), roi_y=float(packet.roi_y), scale=capture.scale)
-            )
-            send_ns = now_ns()
-            packet.timestamp_client_send_ns = send_ns
-            try:
-                transport.send_video(packet)
-            except (ValueError, OSError) as exc:
-                log(f"drop frame {packet.frame_id}: {exc}")
-            metrics.record_ns("capture_to_send", packet.timestamp_capture_ns, send_ns)
-            metrics.record_ms("grab", capture.last_grab_ms)
-            metrics.record_ms("encode", capture.last_encode_ms)
+        # timer_resolution is a no-op unless cfg.timer_resolution_ms > 0 (see
+        # app/pacing.py); the FramePacer is the real, always-on pacing fix.
+        with timer_resolution(int(cfg.timer_resolution_ms)):
+            while not stop_event.is_set():
+                packet = capture.capture()
+                # head_x/head_y in the control reply live in the captured ROI's
+                # pixel space (origin at ROI top-left); the executor needs this
+                # offset + display scale to resolve them to absolute screen
+                # pixels. ROI is constant per session, so publishing it here for
+                # Thread B to read is a benign atomic reference write.
+                executor.set_aim_context(
+                    AimContext(roi_x=float(packet.roi_x), roi_y=float(packet.roi_y), scale=capture.scale)
+                )
+                send_ns = now_ns()
+                packet.timestamp_client_send_ns = send_ns
+                try:
+                    transport.send_video(packet)
+                except (ValueError, OSError) as exc:
+                    log(f"drop frame {packet.frame_id}: {exc}")
+                metrics.record_ns("capture_to_send", packet.timestamp_capture_ns, send_ns)
+                metrics.record_ms("grab", capture.last_grab_ms)
+                metrics.record_ms("encode", capture.last_encode_ms)
 
-            hotkey_held = hotkey_vk is None or is_pressed(hotkey_vk)
-            if hotkey_held != hotkey_held_prev:
-                if hotkey_vk is not None:
-                    log(f"[hotkey] {'engaged' if hotkey_held else 'released'}")
-                if not hotkey_held:
-                    # Drop rate-limit history so the next engagement starts fresh.
-                    executor.stop()
-                    output_active = False
-                hotkey_held_prev = hotkey_held
+                if cfg.metrics_interval_s > 0 and time.perf_counter() >= next_metrics_log_s:
+                    log(f"[client metrics] {metrics.format_line()}")
+                    next_metrics_log_s = time.perf_counter() + cfg.metrics_interval_s
 
-            control = transport.pop_control()
-            now = now_ns()
-            applied = False
-            stop_reason: Optional[str] = None
-
-            if control is not None:
-                _record_rtt(metrics, control, now)
-                if control.frame_id <= last_applied_frame:
-                    # Replayed / reordered packet — ignore; do not disturb output.
-                    pass
-                else:
-                    last_applied_frame = control.frame_id
-                    stop_reason = _why_stop(control, now, cfg.max_control_age_ms)
-                    if stop_reason is None and hotkey_held:
-                        executor.apply(control)
-                        applied = True
-            else:
-                last_ts = transport.last_control_ts_ns
-                if last_ts != 0:
-                    silence_ms = (now - last_ts) / 1_000_000.0
-                    if silence_ms > cfg.watchdog_ms:
-                        stop_reason = f"watchdog silence={silence_ms:.0f}ms"
-
-            if applied:
-                output_active = True
-            elif stop_reason is not None:
-                executor.stop()
-                if output_active:
-                    log(f"[stop] {stop_reason}")
-                    output_active = False
-
-            if cfg.metrics_interval_s > 0 and time.perf_counter() >= next_metrics_log_s:
-                log(f"[client metrics] {metrics.format_line()}")
-                next_metrics_log_s = time.perf_counter() + cfg.metrics_interval_s
-
-            elapsed = time.perf_counter() - loop_start
-            time.sleep(max(0.0, frame_period - elapsed))
+                pacer.wait()
     except KeyboardInterrupt:
         log("stopping windows client")
     finally:
+        stop_event.set()
+        control_thread.join(timeout=2.0)
+        executor.stop()  # safe: Thread B has exited, so we are the only caller
         transport.close()
         log("[runner] transport closed")
 
@@ -351,6 +347,90 @@ def run(
 def main() -> None:
     cfg = build_run_config(parse_args())
     run(cfg)
+
+
+class ControlLoop:
+    """Decision logic for one control/execute iteration, factored out of the
+    thread so it is deterministically unit-testable. The executor is touched
+    only from here (Thread B), keeping its rate-limit / freshness state
+    single-threaded. `tick` is the exact body of one loop iteration; calling it
+    with scripted inputs reproduces the live behaviour without real threads.
+    """
+
+    def __init__(
+        self,
+        executor: object,
+        metrics: MetricsRegistry,
+        *,
+        max_control_age_ms: float,
+        watchdog_ms: float,
+        log: LogFn = print,
+        hotkey_logging: bool = True,
+    ) -> None:
+        self._executor = executor
+        self._metrics = metrics
+        self._max_control_age_ms = max_control_age_ms
+        self._watchdog_ms = watchdog_ms
+        self._log = log
+        self._hotkey_logging = hotkey_logging
+        self.last_applied_frame = -1
+        self.output_active = False
+        self.hotkey_held_prev = False
+
+    def tick(
+        self,
+        control: Optional[ControlPacket],
+        hotkey_held: bool,
+        now_ns_value: int,
+        last_control_ts_ns: int,
+    ) -> None:
+        if hotkey_held != self.hotkey_held_prev:
+            if self._hotkey_logging:
+                self._log(f"[hotkey] {'engaged' if hotkey_held else 'released'}")
+            if not hotkey_held:
+                # Drop rate-limit history so the next engagement starts fresh.
+                self._executor.stop()
+                self.output_active = False
+            self.hotkey_held_prev = hotkey_held
+
+        if control is not None:
+            _record_rtt(self._metrics, control, now_ns_value)
+            if control.frame_id <= self.last_applied_frame:
+                return  # replayed / reordered — ignore, don't disturb output
+            self.last_applied_frame = control.frame_id
+            stop_reason = _why_stop(control, now_ns_value, self._max_control_age_ms)
+            if stop_reason is None and hotkey_held:
+                self._executor.apply(control)
+                self.output_active = True
+            elif stop_reason is not None:
+                self._executor.stop()
+                if self.output_active:
+                    self._log(f"[stop] {stop_reason}")
+                    self.output_active = False
+        elif last_control_ts_ns:
+            silence_ms = (now_ns_value - last_control_ts_ns) / 1_000_000.0
+            if silence_ms > self._watchdog_ms:
+                self._executor.stop()
+                if self.output_active:
+                    self._log(f"[stop] watchdog silence={silence_ms:.0f}ms")
+                    self.output_active = False
+
+
+def _control_exec_loop(
+    control_loop: ControlLoop,
+    transport: object,
+    stop_event: threading.Event,
+    hotkey_vk: Optional[int],
+    poll_timeout_s: float = 0.008,
+) -> None:
+    """Thread B: apply control packets as they arrive. `get_control` blocks up
+    to `poll_timeout_s`, so it wakes immediately on a packet yet still services
+    hotkey-release and the silence watchdog when the stream goes quiet. Exits
+    within one poll interval of `stop_event` being set."""
+    while not stop_event.is_set():
+        control = transport.get_control(timeout=poll_timeout_s)
+        hotkey_held = hotkey_vk is None or is_pressed(hotkey_vk)
+        control_loop.tick(control, hotkey_held, now_ns(), transport.last_control_ts_ns)
 
 
 def _why_stop(control: ControlPacket, now_ns_value: int, max_age_ms: float) -> Optional[str]:
