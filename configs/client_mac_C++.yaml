@@ -5,7 +5,7 @@ capture:
   platform: mac
   method: imagegrab          # active. 'screencapturekit' = placeholder.
   fps: 60.0
-  roi: null                  # [x, y, w, h] or null = full screen
+  roi: null                  # [x, y, w, h] (native px, top-left origin) or null = centered 640x640 ROI
   keep_latest_only: true
 
 encode:

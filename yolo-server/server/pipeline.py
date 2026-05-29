@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -27,6 +28,40 @@ class PipelineConfig:
     min_box_confidence: float = 0.3
     min_head_conf: float = 0.35
     target_type: str = "head"
+    # Target ACQUISITION policy — only affects picking a NEW lead. An already-
+    # locked target is held through dropouts via the track_buffer path and is
+    # NOT re-scored here, so this never causes a lock to flicker.
+    #
+    # The shipped tracker.main_target() picks the longest-lived track wherever
+    # it is in frame. That was fine for a 512 grab, but with a 640 FOV a long-
+    # tracked EDGE person outranks a fresh CENTRAL one and hijacks the aim —
+    # the "edge target steals control" failure. center_select_weight blends a
+    # center-distance term into acquisition so the lead nearest the aim point
+    # (what the PID drives to) wins. 1.0 = pure center distance; 0.0 = exact
+    # legacy behaviour (longest-lived). The remainder weights box confidence
+    # and track longevity, so ties near center still favour the stabler track.
+    center_select_weight: float = 0.6
+    # ── Assist zone (detection range ≠ control range) ────────────────────
+    # The grab is 640 but the cursor should not be yanked toward a target just
+    # because it is visible at the frame edge. This gates the PID OUTPUT by the
+    # active head's distance from the aim center: full authority near center,
+    # tapering to zero past the outer radius (detect-only / soft release). It
+    # does NOT touch selection (center_select_weight) or the track lock
+    # (track_buffer) — purely an output gain, so an off-center or re-acquired
+    # target is approached gently instead of snapped to.
+    #
+    # NOTE for THIS architecture: weight at center is kept at 1.0 on purpose.
+    # The loop is lag-dominated (see tools/follow_loop_sim.py); attenuating
+    # near center would only add settling lag. We attenuate the EDGE, not the
+    # core. Radii are in ROI pixels measured from the aim center; defaults
+    # follow the 640 layering (outer 384², inner 256²).
+    assist_zone_enabled: bool = True
+    assist_outer_radius_px: float = 192.0  # beyond → weight 0 (detect-only / release)
+    assist_inner_radius_px: float = 128.0  # within → full-strength band begins
+    assist_edge_weight: float = 0.40       # weight at the inner-radius boundary
+    assist_core_weight: float = 1.00       # weight at the aim center (full authority)
+    assist_enter_sharpness: float = 10.0   # ramp-UP rate (1-exp(-k·dt)); 进入慢
+    assist_exit_sharpness: float = 24.0    # ramp-DOWN rate; 退出快
 
 
 METRIC_SPECS: tuple[StatSpec, ...] = (
@@ -115,6 +150,12 @@ class InferencePipeline:
         self._consecutive_filter_reject = 0
         self._active_target_id: Optional[int] = None
         self._last_head_xy: Optional[tuple[float, float]] = None
+        # Assist-zone output gain (temporally smoothed). Starts at 0 so the
+        # first lock ramps in (进入慢); reset to 0 on lost / re-lock so a new
+        # acquisition engages softly instead of snapping. _last_capture_ns
+        # gives the frame dt for the frame-rate-independent ramp.
+        self._assist_weight = 0.0
+        self._last_capture_ns: Optional[int] = None
 
     def run(self, packet: VideoPacket, recv_ns: int) -> ControlPacket:
         infer_start = now_ns()
@@ -124,20 +165,24 @@ class InferencePipeline:
         tracks = self.tracker.update(detections)
         track_end = now_ns()
 
-        # head_select cost: detector already computed head per detection;
-        # tracker just copies it through. Surface a small constant so the
-        # metric exists end-to-end (real cost lives inside the detector).
-        head_select_start = now_ns()
-        target, has_fresh_detection = self._select_target_with_lock(tracks)
-        head_select_end = now_ns()
-
-        # aim center: ROI center if present, else frame center.
+        # aim center: ROI center if present, else frame center. Computed
+        # before target selection so acquisition can prefer the candidate
+        # nearest the point the PID actually drives to (see _pick_target) —
+        # the load-bearing fix once the grab widens to 640 and more off-center
+        # candidates appear.
         if packet.roi_w > 0 and packet.roi_h > 0:
             aim_x = packet.roi_w / 2.0
             aim_y = packet.roi_h / 2.0
         else:
             aim_x = packet.width / 2.0
             aim_y = packet.height / 2.0
+
+        # head_select cost: detector already computed head per detection;
+        # tracker just copies it through. Surface a small constant so the
+        # metric exists end-to-end (real cost lives inside the detector).
+        head_select_start = now_ns()
+        target, has_fresh_detection = self._select_target_with_lock(tracks, aim_x, aim_y)
+        head_select_end = now_ns()
 
         mode: str
         pid_step: PidStep
@@ -282,15 +327,33 @@ class InferencePipeline:
         kalman_has_state = self.estimator.has_state
         within_lost = self._consecutive_lost < self.config.lost_after_frames
 
+        # Frame dt for the assist-zone ramp (frame-rate independent). Uses the
+        # client capture clock delta between consecutive frames; clamped so a
+        # late/dropped frame can't make the gain jump.
+        if self._last_capture_ns is not None:
+            dt_s = (packet.timestamp_capture_ns - self._last_capture_ns) / 1e9
+            dt_s = min(0.1, max(1e-3, dt_s))
+        else:
+            dt_s = 1.0 / 60.0
+        self._last_capture_ns = packet.timestamp_capture_ns
+
         if not within_lost or not kalman_has_state:
             # Either out of patience (no head for lost_after_frames) or
             # never locked on in the first place — stop output cleanly.
             self.controller.reset()
+            # Drop the assist gain so the NEXT acquisition ramps in softly
+            # (进入慢) rather than snapping at whatever weight we left off at.
+            self._assist_weight = 0.0
             mode = "lost"
             pid_step = PidStep(0.0, 0.0, 0.0, 0.0)
         else:
             pid_step = self.controller.step(ahead.x, ahead.y, aim_x, aim_y)
             mode = "track"
+            if self.config.assist_zone_enabled:
+                # Gate the PID output by the active head's distance from the
+                # aim center: full authority near center, tapering to 0 past
+                # the outer radius. Detection range (640) ≠ control range.
+                pid_step = self._apply_assist_zone(pid_step, ahead, aim_x, aim_y, dt_s)
             if not keypoint_valid:
                 # Server is holding the cursor on the predicted head this
                 # frame. Surface it both as a counter (so the new "no per-
@@ -357,7 +420,7 @@ class InferencePipeline:
         )
 
     def _select_target_with_lock(
-        self, tracks: list[Track]
+        self, tracks: list[Track], aim_x: float, aim_y: float
     ) -> tuple[Optional[Track], bool]:
         """Pick this frame's target and report whether it has a fresh detection.
 
@@ -403,12 +466,100 @@ class InferencePipeline:
             # the previous target's stale state and the PID would step
             # at its output_limit on frame one. The id is overwritten
             # by run() once a fresh main_target choice is committed.
-        candidate = self.tracker.main_target(
-            [t for t in tracks if t.confidence >= self.config.min_box_confidence]
+        candidate = self._pick_target(
+            [t for t in tracks if t.confidence >= self.config.min_box_confidence],
+            aim_x,
+            aim_y,
         )
         if candidate is None:
             return None, False
         return candidate, True
+
+    def _pick_target(
+        self, candidates: list[Track], aim_x: float, aim_y: float
+    ) -> Optional[Track]:
+        """Choose this frame's NEW lead from the confidence-gated candidates.
+
+        With ``center_select_weight == 0`` this defers to the tracker's own
+        ``main_target`` (longest-lived) for byte-identical legacy behaviour.
+        Otherwise it scores each candidate with ``_acquire_score`` so the lead
+        nearest the aim center wins, and falls back to ``main_target`` if the
+        list is empty.
+        """
+        if not candidates:
+            return None
+        if self.config.center_select_weight <= 0.0:
+            return self.tracker.main_target(candidates)
+        # Normalize center distance by the center→corner span so the score is
+        # ROI/frame-size independent (0 at a corner, 1 at dead center).
+        r_norm = (aim_x * aim_x + aim_y * aim_y) ** 0.5 or 1.0
+        return max(
+            candidates,
+            key=lambda t: self._acquire_score(t, aim_x, aim_y, r_norm),
+        )
+
+    def _acquire_score(
+        self, track: Track, aim_x: float, aim_y: float, r_norm: float
+    ) -> float:
+        """Acquisition score in ~[0,1]: center-distance dominant, with box
+        confidence and track longevity as the non-center remainder so two
+        equally-central candidates still resolve to the stabler track."""
+        px = track.head_x if track.keypoint_valid else track.center_x
+        py = track.head_y if track.keypoint_valid else track.center_y
+        dist = ((px - aim_x) ** 2 + (py - aim_y) ** 2) ** 0.5
+        center_score = max(0.0, 1.0 - dist / r_norm)
+        conf_score = max(0.0, min(1.0, track.confidence))
+        hits_score = track.hits / (track.hits + 10.0)  # saturating longevity
+        w = self.config.center_select_weight
+        return w * center_score + (1.0 - w) * (0.7 * conf_score + 0.3 * hits_score)
+
+    def _apply_assist_zone(
+        self, step: PidStep, ahead, aim_x: float, aim_y: float, dt_s: float
+    ) -> PidStep:
+        """Scale the PID output by the smoothed assist-zone gain.
+
+        Spatial shaping: full ``assist_core_weight`` near the aim center,
+        smoothstep-tapered to ``assist_edge_weight`` at the inner radius, then
+        to 0 at the outer radius (detect-only / soft release). Temporal
+        shaping: the gain ramps toward that spatial target with
+        ``assist_enter_sharpness`` when rising and ``assist_exit_sharpness``
+        when falling (进入慢, 退出快), both frame-rate independent. Returns a new
+        PidStep with dx/dy scaled; error fields pass through for diagnostics.
+        """
+        dist = ((ahead.x - aim_x) ** 2 + (ahead.y - aim_y) ** 2) ** 0.5
+        target_w = self._assist_zone_weight(dist)
+        sharp = (
+            self.config.assist_enter_sharpness
+            if target_w > self._assist_weight
+            else self.config.assist_exit_sharpness
+        )
+        self._assist_weight += (target_w - self._assist_weight) * (
+            1.0 - math.exp(-sharp * dt_s)
+        )
+        w = self._assist_weight
+        return PidStep(step.dx * w, step.dy * w, step.error_x, step.error_y)
+
+    def _assist_zone_weight(self, dist: float) -> float:
+        """Spatial assist weight in [0, core_weight] from head→center distance."""
+        cfg = self.config
+        outer = cfg.assist_outer_radius_px
+        inner = cfg.assist_inner_radius_px
+        if dist >= outer:
+            return 0.0
+        if dist >= inner:
+            # Outer ring: 0 at the outer radius → edge_weight at the inner.
+            t = (outer - dist) / max(1e-6, outer - inner)
+            return cfg.assist_edge_weight * _smoothstep(t)
+        # Core: edge_weight at the inner radius → core_weight at dead center.
+        t = 1.0 - dist / max(1e-6, inner)
+        return cfg.assist_edge_weight + (
+            cfg.assist_core_weight - cfg.assist_edge_weight
+        ) * _smoothstep(t)
+
+
+def _smoothstep(t: float) -> float:
+    t = 0.0 if t < 0.0 else 1.0 if t > 1.0 else t
+    return t * t * (3.0 - 2.0 * t)
 
 
 def _as_head_point(x: float, y: float, conf: float):

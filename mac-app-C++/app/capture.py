@@ -7,6 +7,15 @@ from typing import Optional
 
 from .protocol import VideoPacket, now_ns
 
+# Side length (native pixels) of the centered ROI used when no explicit
+# `capture.roi` is configured. 640 matches the server's pose model input
+# (configs/server.yaml model.input_size [640,640]) so a centered grab maps
+# 1:1 onto the network with no client- or server-side rescale. Larger than
+# this widens the FOV (see targets sooner laterally) but costs encode +
+# network + a little infer time — and on a latency-dominated loop that cost
+# is real, so 640 is the deliberate ceiling, not a floor to grow past.
+DEFAULT_CENTER_ROI_PX = 640
+
 
 @dataclass(slots=True)
 class Roi:
@@ -21,7 +30,7 @@ class MacCapture:
 
     Primary path: Quartz `CGDisplayCreateImageForRect` — captures just the ROI
     via CoreGraphics, no subprocess. Typical cost on a Retina MacBook for a
-    512x512 ROI is single-digit milliseconds.
+    640x640 ROI is single-digit milliseconds.
 
     Fallback: `PIL.ImageGrab.grab()` — used only when Quartz import fails.
     PIL on macOS shells out to `/usr/sbin/screencapture` (≈80–100ms per call),
@@ -112,9 +121,9 @@ class MacCapture:
         t0 = time.perf_counter()
 
         if self.roi is None:
-            roi_x = (self._display_pixel_w - 512) // 2
-            roi_y = (self._display_pixel_h - 512) // 2
-            roi_w = roi_h = 512
+            roi_x = (self._display_pixel_w - DEFAULT_CENTER_ROI_PX) // 2
+            roi_y = (self._display_pixel_h - DEFAULT_CENTER_ROI_PX) // 2
+            roi_w = roi_h = DEFAULT_CENTER_ROI_PX
         else:
             roi_x, roi_y, roi_w, roi_h = self.roi.x, self.roi.y, self.roi.w, self.roi.h
 
@@ -168,7 +177,10 @@ class MacCapture:
         t0 = time.perf_counter()
         image = ImageGrab.grab()
         roi = self.roi or Roi(
-            (image.width - 512) // 2, (image.height - 512) // 2, 512, 512
+            (image.width - DEFAULT_CENTER_ROI_PX) // 2,
+            (image.height - DEFAULT_CENTER_ROI_PX) // 2,
+            DEFAULT_CENTER_ROI_PX,
+            DEFAULT_CENTER_ROI_PX,
         )
         cropped = image.crop((roi.x, roi.y, roi.x + roi.w, roi.y + roi.h)).convert("RGB")
         t_grab = time.perf_counter()

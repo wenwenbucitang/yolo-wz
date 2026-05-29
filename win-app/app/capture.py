@@ -7,6 +7,13 @@ from typing import Any, Optional
 
 from .protocol import VideoPacket, now_ns
 
+# Side length (pixels) of the centered ROI used when no explicit `capture.roi`
+# is configured. 640 matches the server's pose model input (configs/server.yaml
+# model.input_size [640,640]) so a centered grab maps 1:1 onto the network with
+# no rescale. Larger widens the FOV but costs encode + network + infer on a
+# latency-dominated loop, so 640 is the deliberate ceiling.
+DEFAULT_CENTER_ROI_PX = 640
+
 
 @dataclass(slots=True)
 class Roi:
@@ -22,12 +29,12 @@ class WindowsCapture:
     Tier 1 — DXGI Desktop Duplication via `bettercam` (preferred) or `dxcam`
     (fallback to the original unmaintained package). Both share the same
     `.create()` + `.grab(region=...)` API so a single code path handles either.
-    Fastest path: 3–8 ms per 512² grab on a real GPU. bettercam ships wheels
+    Fastest path: 3–8 ms per 640² grab on a real GPU. bettercam ships wheels
     for Python 3.11+ while dxcam tops out at 3.10 — try bettercam first so
     newer interpreters still get GPU acceleration.
 
     Tier 2 — `mss` (pure Python ctypes → gdi32 BitBlt): no native wheels
-    needed, works on ARM64. ~5–10 ms per 512² grab; sufficient for 60 fps.
+    needed, works on ARM64. ~5–10 ms per 640² grab; sufficient for 60 fps.
 
     Tier 3 — `PIL.ImageGrab.grab(bbox=...)`: ~80–100 ms per grab inside a VM
     because it shells out to a screen-capture helper. Used only when both
@@ -276,8 +283,8 @@ class WindowsCapture:
 
         width = max(1, width)
         height = max(1, height)
-        roi_w = min(512, width)
-        roi_h = min(512, height)
+        roi_w = min(DEFAULT_CENTER_ROI_PX, width)
+        roi_h = min(DEFAULT_CENTER_ROI_PX, height)
         return Roi((width - roi_w) // 2, (height - roi_h) // 2, roi_w, roi_h)
 
     @staticmethod

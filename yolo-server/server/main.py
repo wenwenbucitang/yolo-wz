@@ -139,6 +139,18 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         filter_reject_reset_after=int(
             cfg_get(config, "pose.filter_reject_reset_after", 3)
         ),
+        center_select_weight=float(
+            cfg_get(config, "pose.center_select_weight", 0.6)
+        ),
+        # Assist zone (detection range ≠ control range) — gates PID output by
+        # the head's distance from the aim center. See configs/server.yaml.
+        assist_zone_enabled=bool(cfg_get(config, "assist.enabled", True)),
+        assist_outer_radius_px=float(cfg_get(config, "assist.outer_radius_px", 192.0)),
+        assist_inner_radius_px=float(cfg_get(config, "assist.inner_radius_px", 128.0)),
+        assist_edge_weight=float(cfg_get(config, "assist.edge_weight", 0.40)),
+        assist_core_weight=float(cfg_get(config, "assist.core_weight", 1.00)),
+        assist_enter_sharpness=float(cfg_get(config, "assist.enter_sharpness", 10.0)),
+        assist_exit_sharpness=float(cfg_get(config, "assist.exit_sharpness", 24.0)),
         max_target_speed_px_per_s=float(
             cfg_resolve(raw.max_target_speed, config, "pose.max_target_speed_px_per_s", 30000.0)
         ),
@@ -262,6 +274,14 @@ def main() -> None:
             min_head_conf=args.min_head_conf,
             lost_after_frames=args.lost_after_frames,
             filter_reject_reset_after=args.filter_reject_reset_after,
+            center_select_weight=args.center_select_weight,
+            assist_zone_enabled=args.assist_zone_enabled,
+            assist_outer_radius_px=args.assist_outer_radius_px,
+            assist_inner_radius_px=args.assist_inner_radius_px,
+            assist_edge_weight=args.assist_edge_weight,
+            assist_core_weight=args.assist_core_weight,
+            assist_enter_sharpness=args.assist_enter_sharpness,
+            assist_exit_sharpness=args.assist_exit_sharpness,
         ),
         keypoint_filter=KeypointFilter(
             KeypointFilterConfig(

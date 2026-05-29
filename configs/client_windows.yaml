@@ -5,7 +5,7 @@ capture:
   platform: windows
   method: dxgi               # active via dxcam; falls back to Pillow ImageGrab bbox.
   fps: 60.0
-  roi: null                  # [x, y, w, h] or null = centered 512x512 ROI
+  roi: null                  # [x, y, w, h] or null = centered 640x640 ROI
   keep_latest_only: true     # informational
 
 encode:

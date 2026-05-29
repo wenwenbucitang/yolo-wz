@@ -56,6 +56,13 @@ pose:
   # applies as a floor for short dt).
   filter_reject_reset_after: 3
   max_target_speed_px_per_s: 30000.0
+  # Target ACQUISITION bias toward screen center. Only affects picking a NEW
+  # lead; a locked target is held through dropouts by track_buffer and is not
+  # re-scored. The default tracker picks the longest-lived track anywhere in
+  # frame — with the 640 grab that lets a long-tracked EDGE person outrank a
+  # fresh CENTRAL one and steal the aim. 0.6 weights center distance 0.6 and
+  # box-confidence/longevity 0.4. 1.0 = pure center; 0.0 = legacy longest-lived.
+  center_select_weight: 0.6
   # Minimum number of COCO head keypoints that must clear min_keypoint_conf
   # for a frame's head measurement to be accepted by KeypointFilter. The
   # head_selector now reports confidence as the AVERAGE of valid head-point
@@ -92,3 +99,27 @@ pid:
   ki_y: 0.0
   max_step: 20.0             # symmetric clamp; sets output_limit_x/y = [-max, +max]
   deadzone_px: 3.0
+
+# Assist zone — separates DETECTION range (the 640 grab) from CONTROL range.
+# The PID output is gated by the active head's distance from the aim center so
+# the cursor is not yanked toward a target merely visible at the frame edge:
+# full authority near center, tapering to 0 past the outer radius (detect-only
+# / soft release). This does NOT change which target is selected
+# (pose.center_select_weight) nor the track lock (tracker.track_buffer) — it is
+# purely an output gain with smoothstep spatial shaping + a frame-rate-
+# independent enter-slow / exit-fast temporal ramp.
+#
+# Radii are ROI pixels from the aim center; defaults follow the 640 layering
+# (outer 384² box → radius 192, inner 256² box → radius 128). core_weight is
+# kept at 1.0 on purpose: the loop is lag-dominated (tools/follow_loop_sim.py),
+# so we attenuate the EDGE, never the center. These radii define the feel —
+# tune them in-game. enabled=false restores pre-assist behaviour (drive at full
+# authority anywhere a target is locked).
+assist:
+  enabled: true
+  outer_radius_px: 192.0     # beyond this → weight 0 (detect/track only, no drive)
+  inner_radius_px: 128.0     # within this → full-strength band begins
+  edge_weight: 0.40          # gain at the inner-radius boundary
+  core_weight: 1.00          # gain at the aim center (full authority; keep at 1.0)
+  enter_sharpness: 10.0      # ramp-up rate when a target enters the zone (进入慢)
+  exit_sharpness: 24.0       # ramp-down rate when it leaves (退出快)
