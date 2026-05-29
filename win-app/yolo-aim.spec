@@ -35,10 +35,25 @@ for _name in ("bettercam", "dxcam", "comtypes", "mss"):
     datas += _d
 
 
+# Bundle the native DXGI capture DLL when it has been built (build_native.ps1
+# stages it at app\yolo_win_dxgi_capture.dll). Without it the frozen exe simply
+# falls back to bettercam -> mss -> PIL — so the build never hard-fails on its
+# absence, but if it IS present the packaged exe must carry it or capture.method
+# native_dxgi would silently degrade to bettercam at runtime.
+import os as _os
+binaries = []
+_dll = _os.path.join("app", "yolo_win_dxgi_capture.dll")
+if _os.path.isfile(_dll):
+    binaries.append((_dll, "."))
+    print(f"[spec] bundling native capture DLL: {_dll}")
+else:
+    print(f"[spec] native capture DLL not found ({_dll}); exe will use bettercam fallback")
+
+
 a = Analysis(
     ["launcher.py"],
     pathex=["."],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hidden,
     hookspath=[],

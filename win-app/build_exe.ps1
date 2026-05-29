@@ -25,6 +25,12 @@ python -m pip install bettercam
 Write-Host "[build] trying optional dxcam..."
 python -m pip install dxcam
 
+# Optional native DXGI capture backend. build_native.ps1 no-ops (exit 0) when
+# cmake/MSVC aren't on PATH, so a missing toolchain never fails the exe build —
+# the client just falls back to bettercam -> mss -> PIL at runtime.
+Write-Host "[build] building optional native DXGI capture backend..."
+& (Join-Path $PSScriptRoot "build_native.ps1")
+
 Write-Host "[build] cleaning previous build/dist..."
 if (Test-Path -LiteralPath "build") { Remove-Item -Recurse -Force "build" }
 if (Test-Path -LiteralPath "dist")  { Remove-Item -Recurse -Force "dist" }

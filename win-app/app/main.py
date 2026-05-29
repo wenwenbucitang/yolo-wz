@@ -66,6 +66,13 @@ class RunConfig:
     fps: float = 30.0
     jpeg_quality: int = 72
     roi: Optional[tuple[int, int, int, int]] = None
+    # Capture backend selector. "dxgi" = bettercam -> mss -> PIL (current
+    # default). "native_dxgi" = self-controlled IDXGIOutputDuplication
+    # (app.dxgi_native) with the same chain as fallback. Anything else is
+    # treated as "dxgi".
+    capture_method: str = "dxgi"
+    # Which DXGI output (monitor) the native backend duplicates; 0 = primary.
+    capture_output_index: int = 0
     execute: bool = False
     max_dx: float = 256.0
     max_dy: float = 256.0
@@ -103,6 +110,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fps", type=float)
     parser.add_argument("--jpeg-quality", type=int)
     parser.add_argument("--roi", nargs=4, type=int, metavar=("X", "Y", "W", "H"))
+    parser.add_argument(
+        "--capture-method",
+        choices=("dxgi", "native_dxgi"),
+        help="capture backend: dxgi (bettercam->mss->PIL) or native_dxgi (own DXGI duplication)",
+    )
+    parser.add_argument(
+        "--capture-output-index", type=int,
+        help="DXGI output (monitor) index for native_dxgi; 0 = primary",
+    )
     parser.add_argument("--execute", action="store_true", default=None, help="move the mouse with SendInput")
     parser.add_argument("--max-dx", type=float)
     parser.add_argument("--max-dy", type=float)
@@ -146,6 +162,11 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
     else:
         roi = (int(roi_raw[0]), int(roi_raw[1]), int(roi_raw[2]), int(roi_raw[3]))
 
+    capture_method = cfg_resolve(raw.capture_method, config, "capture.method", "dxgi")
+    if capture_method not in ("dxgi", "native_dxgi"):
+        print(f"[config] capture.method={capture_method!r} is not implemented; using dxgi")
+        capture_method = "dxgi"
+
     return RunConfig(
         server=cfg_resolve(raw.server, config, "network.server_ip", "127.0.0.1"),
         video_port=int(cfg_resolve(raw.video_port, config, "network.video_port", 5000)),
@@ -154,6 +175,10 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
         fps=float(cfg_resolve(raw.fps, config, "capture.fps", 30.0)),
         jpeg_quality=int(cfg_resolve(raw.jpeg_quality, config, "encode.jpeg_quality", 72)),
         roi=roi,
+        capture_method=capture_method,
+        capture_output_index=int(
+            cfg_resolve(raw.capture_output_index, config, "capture.output_index", 0)
+        ),
         execute=bool(raw.execute if raw.execute is not None else execute_from_config),
         max_dx=float(cfg_resolve(raw.max_dx, config, "executor.max_dx", 256.0)),
         max_dy=float(cfg_resolve(raw.max_dy, config, "executor.max_dy", 256.0)),
@@ -200,7 +225,12 @@ def run(
         stop_event = threading.Event()
 
     roi = Roi(*cfg.roi) if cfg.roi else None
-    capture = WindowsCapture(roi=roi, jpeg_quality=cfg.jpeg_quality)
+    capture = WindowsCapture(
+        roi=roi,
+        jpeg_quality=cfg.jpeg_quality,
+        use_native=cfg.capture_method == "native_dxgi",
+        native_output_index=cfg.capture_output_index,
+    )
     if cfg.protocol == "quic":
         from .transport_quic import QuicClient
 

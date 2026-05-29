@@ -3,7 +3,13 @@
 
 capture:
   platform: windows
-  method: dxgi               # active via dxcam; falls back to Pillow ImageGrab bbox.
+  # dxgi        = bettercam/dxcam -> mss -> PIL.ImageGrab (default, no native build).
+  # native_dxgi = self-controlled IDXGIOutputDuplication (native/dxgi_capture.dll,
+  #               built via build_native.ps1); falls back to the dxgi chain if the
+  #               DLL is missing or init/grab fails. Lower-overhead grab: GPU ROI
+  #               copy + one CPU map, no PIL.fromarray. Encode stays JPEG for now.
+  method: dxgi
+  output_index: 0            # native_dxgi only: DXGI output (monitor) to duplicate; 0 = primary.
   fps: 60.0
   roi: null                  # [x, y, w, h] or null = centered 640x640 ROI
   keep_latest_only: true     # informational

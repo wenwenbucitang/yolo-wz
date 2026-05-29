@@ -24,7 +24,16 @@ class Roi:
 
 
 class WindowsCapture:
-    """ROI screen capture for Windows, four-tier fallback chain.
+    """ROI screen capture for Windows: an optional native Tier 0 plus a
+    three-tier fallback chain.
+
+    Tier 0 — self-controlled DXGI Desktop Duplication (`app.dxgi_native`,
+    backed by native/dxgi_capture/*.dll). Used only when `use_native=True`
+    (config `capture.method: native_dxgi`). Owns its own D3D11 device +
+    IDXGIOutputDuplication + reusable staging texture, so a 640² ROI costs one
+    GPU CopySubresourceRegion + one CPU map — no `PIL.fromarray`/numpy in the
+    grab path. If the DLL is missing or init/grab fails it transparently drops
+    to Tier 1. (Encode is still JPEG via PIL for now; NVENC is a later stage.)
 
     Tier 1 — DXGI Desktop Duplication via `bettercam` (preferred) or `dxcam`
     (fallback to the original unmaintained package). Both share the same
@@ -50,6 +59,13 @@ class WindowsCapture:
         "frame_id",
         "last_grab_ms",
         "last_encode_ms",
+        "_use_native",
+        "_native_output_index",
+        "_native_initialized",
+        "_native",
+        "_native_ok",
+        "_last_native_frame",
+        "_last_native_region",
         "_camera",
         "_dxcam_initialized",
         "_dxcam_ok",
@@ -63,12 +79,25 @@ class WindowsCapture:
         "_mss_ok",
     )
 
-    def __init__(self, roi: Optional[Roi], jpeg_quality: int = 72) -> None:
+    def __init__(
+        self,
+        roi: Optional[Roi],
+        jpeg_quality: int = 72,
+        use_native: bool = False,
+        native_output_index: int = 0,
+    ) -> None:
         self.roi = roi
         self.jpeg_quality = jpeg_quality
         self.frame_id = 0
         self.last_grab_ms: float = 0.0
         self.last_encode_ms: float = 0.0
+        self._use_native = use_native
+        self._native_output_index = native_output_index
+        self._native_initialized = False
+        self._native: Any = None
+        self._native_ok = False
+        self._last_native_frame: Optional[tuple[bytes, int, int]] = None
+        self._last_native_region: Optional[tuple[int, int, int, int]] = None
         self._camera: Any = None
         self._dxcam_initialized = False
         self._dxcam_ok = False
@@ -127,6 +156,13 @@ class WindowsCapture:
             print(f"[capture] {backend_name} backend")
 
     def capture(self) -> VideoPacket:
+        if self._use_native:
+            if not self._native_initialized:
+                self._init_native()
+            if self._native_ok:
+                packet = self._capture_native()
+                if packet is not None:
+                    return packet
         if not self._dxcam_initialized:
             self._init_dxcam()
         if self._dxcam_ok:
@@ -140,6 +176,60 @@ class WindowsCapture:
             if packet is not None:
                 return packet
         return self._capture_pil()
+
+    def _init_native(self) -> None:
+        """Load the native DXGI backend. Any failure leaves `_native_ok` False
+        so `capture()` falls through to the bettercam -> mss -> PIL chain."""
+        self._native_initialized = True
+        if self._display_w <= 0 or self._display_h <= 0:
+            self._display_w, self._display_h = self._primary_display_size()
+        try:
+            from .dxgi_native import NativeDxgiCapture
+
+            self._native = NativeDxgiCapture(output_index=self._native_output_index)
+        except Exception as exc:
+            print(f"[capture] native dxgi unavailable ({exc}); trying bettercam next")
+            self._native = None
+            return
+        self._native_ok = True
+        print(
+            f"[capture] native dxgi backend: output={self._native_output_index} "
+            f"display={self._display_w}x{self._display_h} px"
+        )
+
+    def _capture_native(self) -> Optional[VideoPacket]:
+        from PIL import Image
+
+        capture_ns = now_ns()
+        t0 = time.perf_counter()
+        roi = self._resolve_roi()
+        region = self._region_tuple(roi)
+
+        # 8 ms gives Desktop Duplication room to deliver a fresh frame within a
+        # 60 fps budget; on a static desktop AcquireNextFrame may time out (DDA
+        # only emits on change), which we treat as "reuse last", same as dxcam.
+        try:
+            result = self._native.grab(roi.x, roi.y, roi.w, roi.h, timeout_ms=8)
+        except Exception as exc:
+            print(f"[capture] native dxgi grab failed ({exc}); trying bettercam next")
+            self._native_ok = False
+            self._native = None
+            return None
+
+        if result is None:
+            if self._last_native_frame is None or self._last_native_region != region:
+                return None
+            result = self._last_native_frame
+        else:
+            self._last_native_frame = result
+            self._last_native_region = region
+
+        buf, w, h = result
+        # Native hands back BGRA; decode as BGRX so the channel order matches
+        # the mss path (and bettercam's RGB), giving the server consistent RGB.
+        image = Image.frombytes("RGB", (w, h), buf, "raw", "BGRX")
+        t_grab = time.perf_counter()
+        return self._encode_packet(image, roi, capture_ns, t0, t_grab)
 
     def _capture_dxcam(self) -> Optional[VideoPacket]:
         from PIL import Image
