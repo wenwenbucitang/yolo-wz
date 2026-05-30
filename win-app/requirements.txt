@@ -1,6 +1,33 @@
-dxcam>=0.0.5; platform_system == "Windows"
-pillow>=10.0.0
-PyYAML>=6.0
-# Optional: QUIC transport. Required when network.protocol=quic.
-aioquic>=1.0.0
-cryptography>=42.0.0
+# win-app client dependencies — `pip install -r requirements.txt` should be
+# one-shot on Windows (Python 3.11–3.13). Everything the app imports at runtime
+# is listed here; the standard library (tkinter, asyncio, ctypes, ssl, …) ships
+# with Python and is not pip-installable.
+#
+# Deliberately NOT listed (verified against the source):
+#   - numpy   : appears only in comments, never imported.
+#   - pywin32 : the "win32" hits are `sys.platform == "win32"` checks, not imports.
+#   - cv2     : not imported by the app directly — it is pulled in *through*
+#               bettercam (see opencv-python below).
+
+# ── Core (always required) ───────────────────────────────────────────────
+pillow>=10.0.0                 # JPEG encode + PIL.ImageGrab capture fallback
+PyYAML>=6.0                    # config loading
+
+# ── QUIC transport (network.protocol: quic — the default) ────────────────
+aioquic>=1.0.0                 # QUIC client transport
+cryptography>=42.0.0           # aioquic's TLS backend; also tools/generate_quic_cert.py
+
+# ── Screen capture backends (Windows) ────────────────────────────────────
+# Tier chain in app/capture.py:  bettercam / dxcam (DXGI)  →  mss  →  PIL.
+# bettercam is the maintained DXGI backend for Python 3.11+. It imports OpenCV
+# at grab time, so opencv-python MUST be installed alongside it — without it
+# bettercam imports fine but throws "No module named 'cv2'" on the first grab
+# and silently degrades to mss (which can fail with a BitBlt error on some
+# machines, crashing capture). Pin them together so that never happens.
+bettercam>=1.0.0; platform_system == "Windows"
+opencv-python>=4.8.0; platform_system == "Windows"
+# dxcam only ships wheels up to Python 3.10; gate it so pip doesn't try (and
+# fail) to build it from source on 3.11+. bettercam covers 3.11+ instead.
+dxcam>=0.0.5; platform_system == "Windows" and python_version < "3.11"
+# Pure-Python fallback when no DXGI backend is available.
+mss>=9.0.0

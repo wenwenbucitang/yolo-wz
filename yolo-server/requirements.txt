@@ -3,6 +3,11 @@ opencv-python>=4.6.0
 pillow>=10.0.0
 ultralytics>=8.4.0
 PyYAML>=6.0
+# Hungarian assignment for the ByteTrack data association (server/tracker.py).
+# Imported directly there, so pin it directly — it otherwise only arrives as a
+# transitive ultralytics dep. Without it the tracker falls back to a greedy
+# matcher (runs, but more track-ID switches).
+scipy>=1.10.0
 # Optional: QUIC transport. Required when service.protocol=quic.
 aioquic>=1.0.0
 cryptography>=42.0.0
