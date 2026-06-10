@@ -35,7 +35,10 @@ DEFAULTS = dict(
     max_dx="256",
     max_dy="256",
     max_rate="18000",
-    max_predict_age_ms="40",
+    # 120 ms ≈ 7 frames of velocity-extrapolated server prediction: rides
+    # through motion-blur dropout bursts on fast targets instead of freezing
+    # at 2.4 frames. Matches configs/client_windows.yaml.
+    max_predict_age_ms="120",
     hotkey_enabled=True,
     hotkey="right_mouse",
 )

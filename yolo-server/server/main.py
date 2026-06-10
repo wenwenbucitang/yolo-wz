@@ -191,6 +191,9 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         ),
         match_iou=float(cfg_resolve(raw.match_iou, config, "tracker.match_thresh", 0.3)),
         track_buffer=int(cfg_resolve(raw.track_buffer, config, "tracker.track_buffer", 30)),
+        motion_assoc=bool(cfg_get(config, "tracker.motion_assoc", True)),
+        motion_proj_max_px=float(cfg_get(config, "tracker.motion_proj_max_px", 160.0)),
+        rescue_dist_factor=float(cfg_get(config, "tracker.rescue_dist_factor", 1.0)),
         kalman_process_noise=float(
             cfg_resolve(raw.kalman_process_noise, config, "kalman.process_noise", 1.0)
         ),
@@ -255,6 +258,9 @@ def main() -> None:
             track_low_thresh=args.track_low_thresh,
             new_track_thresh=args.new_track_thresh,
             min_head_conf=args.min_head_conf,
+            motion_assoc=args.motion_assoc,
+            motion_proj_max_px=args.motion_proj_max_px,
+            rescue_dist_factor=args.rescue_dist_factor,
         )
     )
     estimator = KalmanEstimator2D(

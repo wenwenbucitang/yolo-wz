@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.executor import (  # noqa: E402
     AimContext,
+    AimSelector,
     ExecutorLimits,
     FollowPlanner,
     _select_aim_point,
@@ -281,13 +282,20 @@ class TestAimPointSelection(unittest.TestCase):
         self.assertAlmostEqual(point[0], 1000.0 + 100.0)
         self.assertAlmostEqual(point[1], 500.0 + 50.0)
 
-    def test_auto_distrusts_diverged_prediction(self):
+    def test_auto_caps_diverged_prediction(self):
+        """A prediction far from the head can displace the aim by at most the
+        trust allowance, in the prediction's direction (cap, not reject)."""
         control = _control(
             head_x=100.0, head_y=50.0,
             predicted_x=400.0, predicted_y=300.0,  # 390 px from head
         )
-        (point, _) = self._select(control)
-        self.assertAlmostEqual(point[0], 1000.0 + 100.0, msg="diverged prediction must be ignored")
+        (point, _) = self._select(control, trust=64.0)
+        off = math.hypot(point[0] - (1000.0 + 100.0), point[1] - (500.0 + 50.0))
+        self.assertLessEqual(off, 64.0 + 1e-6, "offset must be capped at the allowance")
+        self.assertGreater(off, 60.0, "cap should bind (offset ≈ allowance)")
+        # Direction preserved: toward the prediction (positive x and y).
+        self.assertGreater(point[0], 1000.0 + 100.0)
+        self.assertGreater(point[1], 500.0 + 50.0)
 
     def test_head_mode_is_legacy(self):
         control = _control(
@@ -319,6 +327,47 @@ class TestAimPointSelection(unittest.TestCase):
         (point, ts) = self._select(control, last_ts=None)
         self.assertIsNone(point)
         self.assertIsNone(ts)
+
+
+class TestAimSelectorDynamicGate(unittest.TestCase):
+    """The trust allowance must scale with MEASURED head speed and collapse
+    within a couple of frames of a stop — the property that lets a fast
+    target keep its latency-compensation lead (跟得紧) without buying it back
+    as sail-past when it stops (不过冲)."""
+
+    CTX = AimContext(roi_x=0.0, roi_y=0.0, scale=1.0)
+
+    def _run(self, frames):
+        sel = AimSelector(ExecutorLimits())
+        out = []
+        for k, (head, pred) in enumerate(frames):
+            control = _control(head_x=head, head_y=0.0, predicted_x=pred, predicted_y=0.0)
+            out.append(sel.select(control, self.CTX, k * DT))
+        return sel, out
+
+    def test_fast_target_keeps_prediction_lead(self):
+        v = 1500.0
+        lead = 45.0  # ≈ v * 30ms
+        frames = [(v * DT * k, v * DT * k + lead) for k in range(30)]
+        sel, out = self._run(frames)
+        self.assertGreater(sel.head_speed_px_per_s, 1000.0)
+        # Steady state: aim ≈ prediction (full lead admitted).
+        head_x = frames[-1][0]
+        self.assertGreater(out[-1][0] - head_x, lead - 2.0,
+                           "fast target must keep the server's full lead")
+
+    def test_stop_collapses_allowance_within_frames(self):
+        v = 1500.0
+        lead = 45.0
+        frames = [(v * DT * k, v * DT * k + lead) for k in range(30)]
+        stop_x = frames[-1][0]
+        # Target freezes; server prediction keeps (stale) full lead for a while.
+        frames += [(stop_x, stop_x + lead)] * 12
+        sel, out = self._run(frames)
+        self.assertLess(sel.head_speed_px_per_s, 200.0, "head-speed EMA must collapse at a stop")
+        offsets = [out[30 + i][0] - stop_x for i in range(12)]
+        self.assertLess(offsets[-1], 17.0,
+                        f"aim must fall back to ≈head within a few frames of a stop (offsets={['%.0f' % o for o in offsets]})")
 
 
 if __name__ == "__main__":

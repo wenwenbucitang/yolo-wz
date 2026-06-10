@@ -320,8 +320,25 @@ class InferencePipeline:
         # spurious track switches. This branch is the conservative
         # backstop: even if has_state is unexpectedly True with no
         # current measurement, we still walk the cursor.
+        #
+        # EXTRAPOLATED coast: the horizon is latency compensation PLUS the
+        # time elapsed since the Kalman last accepted a measurement. On a
+        # measured frame that elapsed term is ~0 (update just ran) and this
+        # is exactly the old behaviour. On hold/reject frames it grows each
+        # frame, so the predicted aim point keeps moving WITH the target's
+        # velocity instead of freezing where it was last seen — a fast
+        # target under motion blur used to walk away from a frozen
+        # prediction within 2-3 frames (the cursor visibly stalls), which
+        # violates the first priority: keep up, never lose. The estimator's
+        # max_prediction_offset_px clamp (150 px) bounds how far this can
+        # extrapolate, and lost_after_frames still caps total coast time.
+        extra_coast_s = 0.0
+        last_update_ts = self.estimator.last_update_ts_s
+        if last_update_ts is not None:
+            extra_coast_s = packet.timestamp_capture_ns / 1e9 - last_update_ts
+            extra_coast_s = min(0.5, max(0.0, extra_coast_s))
         ahead = self.estimator.predict_ahead(
-            self.config.latency_compensation_ms / 1000.0
+            self.config.latency_compensation_ms / 1000.0 + extra_coast_s
         )
 
         kalman_has_state = self.estimator.has_state

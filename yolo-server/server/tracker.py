@@ -29,6 +29,16 @@ class Track:
     head_y: float = 0.0
     head_confidence: float = 0.0
     keypoint_valid: bool = False
+    # Bbox-center velocity in px/FRAME (EMA over recent matches). Used by
+    # ByteTracker's motion-compensated association: the track's box is
+    # projected along this velocity before IoU so a fast lateral target
+    # whose new detection no longer overlaps its LAST box still matches its
+    # PROJECTED box. Without this, an 80 px-wide person breaks the IoU≥0.3
+    # floor at ≈2600 px/s @60FPS (half that @30FPS) → track-id switch →
+    # Kalman/PID reset → the exact "fast target shakes the lock off"
+    # failure this stack must never have.
+    vx_pf: float = 0.0
+    vy_pf: float = 0.0
 
     @property
     def center_x(self) -> float:
@@ -51,6 +61,24 @@ class TrackerConfig:
     track_low_thresh: float = 0.1      # stage-2 detection floor (low-conf rescue band)
     new_track_thresh: float = 0.6      # only unmatched stage-1 dets at/above this spawn new tracks
     min_head_conf: float = 0.35        # head payload trust gate for stage-2 matches
+
+    # ── fast-target association (ByteTracker only) ───────────────────────
+    # motion_assoc: project each track's bbox along its px/frame velocity
+    # (× frames since last match) before computing IoU, and run a center-
+    # distance RESCUE pass for high-conf detections that still failed IoU.
+    # Together these keep the SAME track_id on targets fast enough to leave
+    # their previous bbox entirely between frames — the first commandment of
+    # this stack: never lose the lock because the target moved fast.
+    motion_assoc: bool = True
+    # Cap on the PER-FRAME velocity used for projection (px/frame; 160 ≈
+    # 9600 px/s @60FPS). One corrupted velocity sample can't teleport the
+    # search box; the projection itself still spans the full dropout gap so
+    # fast movers are re-acquired where they actually are.
+    motion_proj_max_px: float = 160.0
+    # Rescue gate: unmatched high-conf det matches an unmatched track when
+    # the det center is within rescue_dist_factor × max(box diagonals) of
+    # the track's PROJECTED center. 1.0 ≈ "within one body length".
+    rescue_dist_factor: float = 1.0
 
 
 class Tracker(Protocol):
@@ -172,15 +200,22 @@ class IouTracker:
 
 
 def _iou(a: PoseDetection, b: Track) -> float:
-    ix1 = max(a.x1, b.x1)
-    iy1 = max(a.y1, b.y1)
-    ix2 = min(a.x2, b.x2)
-    iy2 = min(a.y2, b.y2)
+    return _iou_box((a.x1, a.y1, a.x2, a.y2), (b.x1, b.y1, b.x2, b.y2))
+
+
+def _iou_box(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
     iw = max(0.0, ix2 - ix1)
     ih = max(0.0, iy2 - iy1)
     inter = iw * ih
-    area_a = max(0.0, a.x2 - a.x1) * max(0.0, a.y2 - a.y1)
-    area_b = max(0.0, b.x2 - b.x1) * max(0.0, b.y2 - b.y1)
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
     union = area_a + area_b - inter
     if union <= 0.0:
         return 0.0
@@ -231,12 +266,31 @@ class ByteTracker:
 
         track_list = list(self._tracks.values())
 
-        # Stage 1: high-conf dets ↔ all tracks
-        m1, _, un_tr1 = self._associate(high_dets, track_list)
+        # Stage 1: high-conf dets ↔ all tracks (IoU on motion-PROJECTED boxes
+        # when motion_assoc is on — see _projected_box).
+        m1, un_det1, un_tr1 = self._associate(high_dets, track_list)
         for di, ti in m1:
             self._absorb(track_list[ti], high_dets[di], stage=1)
         matched_track_ids: set[int] = {track_list[ti].track_id for _, ti in m1}
         matched_high_dets: set[int] = {di for di, _ in m1}
+
+        # Stage 1.5 — center-distance RESCUE for fast targets. A target fast
+        # enough to leave its previous bbox entirely (zero IoU even after
+        # projection error) would otherwise age its old track AND spawn a new
+        # id — a track switch that resets Kalman/PID downstream and visibly
+        # drops the lock mid-flick. High-conf dets that failed IoU get one
+        # more chance against unmatched tracks by projected-center distance,
+        # gated to ~one body length so crossing strangers don't swap ids.
+        if self.config.motion_assoc and un_det1 and un_tr1:
+            rescued = self._rescue_by_distance(
+                [(di, high_dets[di]) for di in un_det1],
+                [(ti, track_list[ti]) for ti in un_tr1],
+            )
+            for di, ti in rescued:
+                self._absorb(track_list[ti], high_dets[di], stage=1)
+                matched_track_ids.add(track_list[ti].track_id)
+                matched_high_dets.add(di)
+            un_tr1 = [ti for ti in un_tr1 if track_list[ti].track_id not in matched_track_ids]
 
         # Stage 2: low-conf dets ↔ active tracks unmatched in stage 1.
         # Lost-but-not-removed tracks are intentionally excluded here —
@@ -285,8 +339,9 @@ class ByteTracker:
         if not dets or not tracks:
             return [], list(range(len(dets))), list(range(len(tracks)))
 
+        boxes = [self._projected_box(t) for t in tracks]
         iou_matrix = [
-            [_iou(det, track) for track in tracks]
+            [_iou_box((det.x1, det.y1, det.x2, det.y2), box) for box in boxes]
             for det in dets
         ]
 
@@ -311,7 +366,80 @@ class ByteTracker:
         unmatched_tracks = [j for j in range(len(tracks)) if j not in matched_tracks]
         return matches, unmatched_dets, unmatched_tracks
 
+    def _projected_box(self, track: Track) -> tuple[float, float, float, float]:
+        """Track bbox shifted along its px/frame velocity to where the target
+        plausibly IS this frame. Projection spans (lost_count + 1) frames so a
+        track that dropped frames mid-flight searches proportionally further
+        along its heading — re-acquiring a fast mover after a blur burst NEEDS
+        the full v×gap displacement (capping the total would strand the search
+        box behind the target). What IS capped is the per-frame velocity
+        magnitude (motion_proj_max_px, i.e. px/frame ≈ 9600 px/s @60FPS at the
+        default 160): one corrupted velocity sample cannot teleport the box. A
+        long-lost track with a stale heading projects into empty space and
+        simply matches nothing — harmless, and the buffer evicts it."""
+        if not self.config.motion_assoc:
+            return (track.x1, track.y1, track.x2, track.y2)
+        vx, vy = track.vx_pf, track.vy_pf
+        cap = max(0.0, self.config.motion_proj_max_px)
+        vmag = (vx * vx + vy * vy) ** 0.5
+        if cap > 0.0 and vmag > cap:
+            k = cap / vmag
+            vx *= k
+            vy *= k
+        frames = float(track.lost_count + 1)
+        sx = vx * frames
+        sy = vy * frames
+        return (track.x1 + sx, track.y1 + sy, track.x2 + sx, track.y2 + sy)
+
+    def _rescue_by_distance(
+        self,
+        dets: list[tuple[int, PoseDetection]],
+        tracks: list[tuple[int, Track]],
+    ) -> list[tuple[int, int]]:
+        """Greedy nearest-first matching of IoU-orphaned high-conf dets to
+        unmatched tracks via projected-center distance. Returns (det_idx,
+        track_idx) pairs in the ORIGINAL index spaces."""
+        candidates: list[tuple[float, int, int]] = []
+        for di, det in dets:
+            dcx = (det.x1 + det.x2) / 2.0
+            dcy = (det.y1 + det.y2) / 2.0
+            ddiag = ((det.x2 - det.x1) ** 2 + (det.y2 - det.y1) ** 2) ** 0.5
+            for ti, track in tracks:
+                px1, py1, px2, py2 = self._projected_box(track)
+                tcx = (px1 + px2) / 2.0
+                tcy = (py1 + py2) / 2.0
+                tdiag = ((px2 - px1) ** 2 + (py2 - py1) ** 2) ** 0.5
+                dist = ((dcx - tcx) ** 2 + (dcy - tcy) ** 2) ** 0.5
+                gate = self.config.rescue_dist_factor * max(ddiag, tdiag, 1.0)
+                if dist <= gate:
+                    candidates.append((dist, di, ti))
+        candidates.sort()
+        out: list[tuple[int, int]] = []
+        used_d: set[int] = set()
+        used_t: set[int] = set()
+        for dist, di, ti in candidates:
+            if di in used_d or ti in used_t:
+                continue
+            out.append((di, ti))
+            used_d.add(di)
+            used_t.add(ti)
+        return out
+
     def _absorb(self, track: Track, det: PoseDetection, stage: int) -> None:
+        # Per-frame center velocity observation (spanning the dropout gap if
+        # the track was lost) feeding the EMA used for motion projection.
+        span = float(max(1, track.lost_count + 1)) if track.hits > 0 else 1.0
+        new_cx = (det.x1 + det.x2) / 2.0
+        new_cy = (det.y1 + det.y2) / 2.0
+        vx_obs = (new_cx - track.center_x) / span
+        vy_obs = (new_cy - track.center_y) / span
+        if track.hits <= 1:
+            track.vx_pf = vx_obs
+            track.vy_pf = vy_obs
+        else:
+            track.vx_pf += 0.5 * (vx_obs - track.vx_pf)
+            track.vy_pf += 0.5 * (vy_obs - track.vy_pf)
+
         track.x1 = det.x1
         track.y1 = det.y1
         track.x2 = det.x2

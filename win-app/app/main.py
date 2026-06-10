@@ -83,13 +83,20 @@ class RunConfig:
     max_dy: float = 256.0
     max_rate: float = 18000.0
     deadzone_px: float = 1.0
-    max_predict_age_ms: float = 40.0
+    # Coast window on server predictions after the last real keypoint. Fast
+    # targets are exactly the ones that motion-blur their own keypoints, and
+    # the server now EXTRAPOLATES its prediction along the target's velocity
+    # during dropouts (bounded by its 260 px offset clamp), so following it
+    # for ~7 frames keeps the cursor moving WITH the target through blur
+    # bursts instead of freezing at 2.4 frames (the old 40 ms): 不丢失 first.
+    max_predict_age_ms: float = 120.0
     # Follow shaping (see ExecutorLimits): aim at the server-smoothed point,
     # snap fast beyond snap_radius_px, converge exponentially inside it,
     # hysteresis deadzone at rest. Defaults keep lock-on speed while removing
     # cursor jitter and overshoot.
     aim_point: str = "auto"
     predict_trust_radius_px: float = 16.0
+    predict_lead_trust_s: float = 0.04
     snap_radius_px: float = 64.0
     smooth_tau_ms: float = 28.0
     deadzone_exit_px: float = 3.0
@@ -202,11 +209,14 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
         max_rate=float(cfg_resolve(raw.max_rate, config, "executor.max_rate_px_per_s", 18000.0)),
         deadzone_px=float(cfg_get(config, "executor.deadzone_px", 1.0)),
         max_predict_age_ms=float(
-            cfg_resolve(raw.max_predict_age_ms, config, "executor.max_predict_age_ms", 40.0)
+            cfg_resolve(raw.max_predict_age_ms, config, "executor.max_predict_age_ms", 120.0)
         ),
         aim_point=str(cfg_get(config, "executor.aim_point", "auto")),
         predict_trust_radius_px=float(
             cfg_get(config, "executor.predict_trust_radius_px", 16.0)
+        ),
+        predict_lead_trust_s=float(
+            cfg_get(config, "executor.predict_lead_trust_s", 0.04)
         ),
         snap_radius_px=float(cfg_get(config, "executor.snap_radius_px", 64.0)),
         smooth_tau_ms=float(cfg_get(config, "executor.smooth_tau_ms", 28.0)),
@@ -293,6 +303,7 @@ def run(
         max_predict_age_ms=cfg.max_predict_age_ms,
         aim_point=aim_point,
         predict_trust_radius_px=cfg.predict_trust_radius_px,
+        predict_lead_trust_s=cfg.predict_lead_trust_s,
         snap_radius_px=cfg.snap_radius_px,
         smooth_tau_ms=cfg.smooth_tau_ms,
         deadzone_exit_px=cfg.deadzone_exit_px,

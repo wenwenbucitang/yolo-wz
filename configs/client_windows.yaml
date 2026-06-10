@@ -55,16 +55,19 @@ executor:
   max_rate_px_per_s: 18000.0
   deadzone_px: 1.0           # rest ENTER threshold (px, radial)
   deadzone_exit_px: 3.0      # rest LEAVE threshold; gap = no limit-cycle dither
-  max_predict_age_ms: 40.0
-  # aim_point: auto = at rest / in slow pursuit follow the server's Kalman-
-  # smoothed predicted point (filters detection noise → cursor parks instead
-  # of buzzing). The trust radius is TIGHT on purpose: the moment
-  # |predicted − head| exceeds it (fast motion, sudden stop, dart) the
-  # executor follows the RAW head, which never leads the target — so Kalman
-  # velocity transients can never sail the cursor past a stopped target.
-  # head = legacy raw-measurement aiming everywhere.
+  # 预测 coast 窗口（自最后一个真实关键点起）。高速目标恰恰最容易把自己的
+  # 关键点拍糊（运动模糊）；服务器现在会在丢检帧沿目标速度【外推】预测点
+  # （260px 偏移钳制兜底），跟着它走 ~7 帧能让光标穿过模糊段持续随动，
+  # 而不是 2.4 帧（旧 40ms）就僵住 —— 不丢失优先。
+  max_predict_age_ms: 120.0
+  # aim_point: auto = 静止/慢速时跟服务器 Kalman 平滑点（滤掉检测噪声 →
+  # 光标停得住）。信任门为【动态】：基础 16px + 自测瞄准点速度 ×
+  # predict_lead_trust_s —— 目标真在高速移动时放行预测点的合法前导量
+  # （v×30ms，跟得紧），急停后速度估计 ~2 帧衰减、门收回 16px → 回退
+  # 原始测量头 → 不冲过停点。head = 全程旧式原始测量瞄准。
   aim_point: auto
   predict_trust_radius_px: 16.0
+  predict_lead_trust_s: 0.04
   # Two-regime closing profile. snap_radius_px: beyond this, close the whole
   # excess in one frame (lock-on speed unchanged). smooth_tau_ms: inside it,
   # close (1 - e^(-dt/τ)) of the remaining error per frame (≈45%/frame at

@@ -54,18 +54,31 @@ class ExecutorLimits:
     max_dy: float = 256.0
     max_rate_px_per_s: float = 18000.0
     deadzone_px: float = 1.0
-    max_predict_age_ms: float = 40.0
+    # 120 ms (≈7 frames) — deliberately LONGER than mac-app-C++'s 40 ms. The
+    # server now extrapolates its prediction along the target velocity during
+    # dropouts and fast targets are precisely the ones that motion-blur their
+    # own keypoints; halting after 2.4 frames guaranteed losing them. The
+    # planner's error-clamped steps + the server's 260 px offset clamp bound
+    # the cost of a wrong coast; losing the target has no upside. 不丢失优先.
+    max_predict_age_ms: float = 120.0
     aim_point: str = "auto"
-    # Trust radius is deliberately TIGHT (≈5σ of keypoint noise). The
+    # BASE trust radius is deliberately TIGHT (≈5σ of keypoint noise). The
     # smoothed prediction is only wanted at rest / slow pursuit, where it
-    # parks the cursor instead of buzzing on raw noise. The moment the
-    # target moves fast, stops, or darts, |predicted − head| exceeds this
-    # and the executor follows the RAW head — which never leads the target,
-    # so the Kalman velocity transient (slow decay after a stop) can never
-    # sail the cursor past the mark. Closed-loop sim: trust=64 let a
-    # post-stop transient drag the cursor ~150 px past a stopped target;
-    # trust=16 eliminates it while keeping rest behaviour parked.
+    # parks the cursor instead of buzzing on raw noise. Closed-loop sim:
+    # a fixed 64 px radius let a post-stop Kalman transient drag the cursor
+    # ~150 px past a stopped target; 16 px eliminates it.
+    #
+    # The EFFECTIVE radius grows with the executor's own measured aim-point
+    # speed: allow = base + |v̂|·predict_lead_trust_s. A genuinely fast
+    # target therefore keeps the server's latency-compensated LEAD (跟得紧 —
+    # the prediction legitimately runs v·30ms ahead of the measured head),
+    # while a sudden stop collapses v̂ within ~2 frames (EMA τ=40 ms) and
+    # the gate snaps back to 16 px → raw head → no sail-past. Priorities in
+    # that order by design: keep up first, then don't overshoot.
     predict_trust_radius_px: float = 16.0
+    # Seconds of self-measured aim velocity admitted into the trust gate.
+    # ≈ the server's latency_compensation horizon plus margin. 0 = fixed gate.
+    predict_lead_trust_s: float = 0.04
     snap_radius_px: float = 64.0
     smooth_tau_ms: float = 28.0
     deadzone_exit_px: float = 3.0
@@ -276,6 +289,14 @@ class FollowPlanner:
         self._residual_y = sy - iy
         return ix, iy
 
+    @property
+    def ff_speed_px_per_s(self) -> float:
+        """Magnitude of the planner's own aim-point velocity estimate. Feeds
+        the dynamic predict-trust gate: fast measured motion widens the gate
+        (accept the server's latency-compensated lead), and its fast EMA decay
+        after a stop narrows it again within ~2 frames."""
+        return math.hypot(self._ff_vx, self._ff_vy)
+
     def _park(self, now_s: float) -> None:
         """Shared rest bookkeeping: clear sub-pixel noise and FF velocity so
         waking from rest starts clean instead of replaying stale momentum.
@@ -292,6 +313,91 @@ class FollowPlanner:
         self._last_ts_s = None
         self._last_error_x = 0.0
         self._last_error_y = 0.0
+
+
+class AimSelector:
+    """OS-free aim-point selection with the dynamic prediction-trust gate.
+
+    Owns two pieces of state the selection depends on:
+
+      * the freshness anchor (`max_predict_age_ms` bookkeeping), and
+      * a velocity EMA of the MEASURED head.
+
+    The trust allowance is `predict_trust_radius_px +
+    head_speed · predict_lead_trust_s`. Measuring the head (not the followed
+    aim point, and not the prediction) is load-bearing: when the target
+    stops, the measured head stops INSTANTLY and the EMA collapses within
+    ~2 frames, slamming the allowance back to the 16 px base while the
+    server's Kalman velocity is still decaying — so the cursor stops riding
+    the stale lead. Gating on the followed aim point was tried first and
+    failed exactly there: the aim kept moving (it was the prediction), the
+    EMA never collapsed, and a 1500 px/s stop overshot by ~85 px.
+    """
+
+    __slots__ = ("limits", "_last_keypoint_ts_s", "_head_prev", "_head_vx", "_head_vy")
+
+    def __init__(self, limits: ExecutorLimits) -> None:
+        self.limits = limits
+        self._last_keypoint_ts_s: Optional[float] = None
+        self._head_prev: Optional[tuple[float, float, float]] = None  # x, y, ts
+        self._head_vx = 0.0
+        self._head_vy = 0.0
+
+    def reset(self) -> None:
+        self._last_keypoint_ts_s = None
+        self._head_prev = None
+        self._head_vx = 0.0
+        self._head_vy = 0.0
+
+    @property
+    def head_speed_px_per_s(self) -> float:
+        return math.hypot(self._head_vx, self._head_vy)
+
+    def select(
+        self, control: ControlPacket, ctx: AimContext, now_s: float
+    ) -> Optional[tuple[float, float]]:
+        if control.keypoint_valid:
+            if self._head_prev is not None:
+                px, py, pts = self._head_prev
+                dt = now_s - pts
+                if 1e-3 <= dt <= 0.2:
+                    # Asymmetric EMA: speed RISES with the full ff_tau_ms
+                    # smoothing (noise robustness) but FALLS three times
+                    # faster. The fall path is what bounds stop overshoot —
+                    # every frame the gate stays open after a hard stop is a
+                    # frame the cursor rides the stale prediction lead, so
+                    # deceleration evidence is acted on almost immediately
+                    # while acceleration evidence is still averaged.
+                    vx_obs = (control.head_x - px) / dt
+                    vy_obs = (control.head_y - py) / dt
+                    new_mag = math.hypot(vx_obs, vy_obs)
+                    cur_mag = math.hypot(self._head_vx, self._head_vy)
+                    tau = max(1e-3, self.limits.ff_tau_ms / 1000.0)
+                    if new_mag < cur_mag:
+                        tau /= 3.0
+                    alpha = 1.0 - math.exp(-dt / tau)
+                    self._head_vx += alpha * (vx_obs - self._head_vx)
+                    self._head_vy += alpha * (vy_obs - self._head_vy)
+                elif dt > 0.2:
+                    # Long gap — stale velocity is worse than none.
+                    self._head_vx = 0.0
+                    self._head_vy = 0.0
+            self._head_prev = (control.head_x, control.head_y, now_s)
+
+        trust = self.limits.predict_trust_radius_px
+        if self.limits.predict_lead_trust_s > 0.0:
+            trust += self.head_speed_px_per_s * self.limits.predict_lead_trust_s
+
+        point, self._last_keypoint_ts_s = _select_aim_point(
+            control,
+            ctx,
+            now_s,
+            self._last_keypoint_ts_s,
+            self.limits.max_predict_age_ms,
+            aim_point=self.limits.aim_point,
+            predict_trust_radius_px=trust,
+        )
+        return point
 
 
 class MouseInput(ctypes.Structure):
@@ -340,7 +446,7 @@ class WindowsSendInputExecutor:
     def __init__(self, limits: ExecutorLimits | None = None) -> None:
         self.limits = limits or ExecutorLimits()
         self._planner = FollowPlanner(self.limits)
-        self._last_keypoint_ts_s: Optional[float] = None
+        self._selector = AimSelector(self.limits)
         self._aim_ctx: Optional[AimContext] = None
         self._user32 = ctypes.windll.user32
 
@@ -355,15 +461,7 @@ class WindowsSendInputExecutor:
             return
 
         now = time.perf_counter()
-        resolved, self._last_keypoint_ts_s = _select_aim_point(
-            control,
-            ctx,
-            now,
-            self._last_keypoint_ts_s,
-            self.limits.max_predict_age_ms,
-            aim_point=self.limits.aim_point,
-            predict_trust_radius_px=self.limits.predict_trust_radius_px,
-        )
+        resolved = self._selector.select(control, ctx, now)
         if resolved is None:
             return
         target_x, target_y = resolved
@@ -378,7 +476,7 @@ class WindowsSendInputExecutor:
 
     def stop(self) -> None:
         self._planner.reset()
-        self._last_keypoint_ts_s = None
+        self._selector.reset()
 
 
 def _resolve_target_point(
@@ -452,14 +550,24 @@ def _select_aim_point(
         or control.predicted_y != 0.0
     )
     if has_prediction:
-        offset = math.hypot(
-            control.predicted_x - control.head_x,
-            control.predicted_y - control.head_y,
-        )
-        if offset <= max(0.0, predict_trust_radius_px):
-            screen_x = (ctx.roi_x + control.predicted_x) / ctx.scale
-            screen_y = (ctx.roi_y + control.predicted_y) / ctx.scale
-            return (screen_x, screen_y), now_s
+        # CAP the prediction's offset from the measured head rather than
+        # binary accept/reject: the aim is head + offset clamped to the trust
+        # allowance. Within the allowance this IS the prediction (smoothing +
+        # latency lead); beyond it the aim degrades gracefully toward the
+        # measured head instead of snapping between two trajectories. A
+        # diverged/garbage prediction can therefore displace the aim by at
+        # most the allowance, in any state.
+        ox = control.predicted_x - control.head_x
+        oy = control.predicted_y - control.head_y
+        allow = max(0.0, predict_trust_radius_px)
+        omag = math.hypot(ox, oy)
+        if omag > allow and omag > 0.0:
+            k = allow / omag
+            ox *= k
+            oy *= k
+        screen_x = (ctx.roi_x + control.head_x + ox) / ctx.scale
+        screen_y = (ctx.roi_y + control.head_y + oy) / ctx.scale
+        return (screen_x, screen_y), now_s
     screen_x = (ctx.roi_x + control.head_x) / ctx.scale
     screen_y = (ctx.roi_y + control.head_y) / ctx.scale
     return (screen_x, screen_y), now_s

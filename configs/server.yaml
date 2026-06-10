@@ -44,7 +44,7 @@ pose:
   # the server flips to mode=lost. Was 10 (167ms) — too tight: any normal
   # arm-wave or quick head-turn would briefly drop keypoints and trigger
   # `[stop] valid=false` on the client, manifesting as cursor stutter.
-  # Safe to widen because the client-side `max_predict_age_ms=40ms` is the
+  # Safe to widen because the client-side `max_predict_age_ms=120ms` is the
   # actual hard upper bound on coasting; the server's lost window controls
   # only when it gives up labeling the target, not how far the cursor drifts.
   lost_after_frames: 30
@@ -81,6 +81,18 @@ tracker:
   new_track_thresh: 0.6
   match_thresh: 0.3          # IoU floor for accepting a match.
   track_buffer: 30
+  # ── 高速目标关联 (first priority: 跟得上 / 不丢失) ──────────────────
+  # motion_assoc: 关联前先把每条轨迹的 bbox 沿其逐帧速度投影到"目标现在
+  # 应该在的位置"再算 IoU，并对 IoU 失配的高置信度检测做中心距离救援。
+  # 纯 IoU 关联在 80px 宽目标 @60FPS 下 ~2600px/s 就会断链（30FPS 减半）→
+  # ID 切换 → Kalman/PID 重置 → 高速甩锁。开启后同一 track_id 可跟住
+  # 帧间完全离开旧框的目标。
+  motion_assoc: true
+  # 每帧速度上限 px/frame（160 ≈ 9600px/s @60FPS）：单帧坏速度样本不能把
+  # 搜索框瞬移；投影本身仍覆盖整个丢检间隔（v×丢失帧数），保证高速目标在
+  # 模糊段后于真实位置被重新拾回。
+  motion_proj_max_px: 160.0
+  rescue_dist_factor: 1.0    # 救援门：det 中心距投影轨迹中心 ≤ 1.0×对角线（约一个身位）
 
 kalman:
   model: cv                  # cv = constant-velocity (only model implemented)
@@ -94,17 +106,18 @@ kalman:
   # velocity; extrapolating it wanders the aim point at rest (光标静止漂移).
   # 12 px/s is far below intentional motion, so real tracking is untouched.
   vel_deadband_px_per_s: 12.0
-  # max_prediction_offset_px — clamp on |predicted - filtered| so a one-frame
-  # velocity spike (bad association) cannot fling the aim point past the
-  # target (过冲保护). 150 px @ 30 ms horizon = 5000 px/s, i.e. engages only
-  # on pathological states, never on legitimate motion.
-  max_prediction_offset_px: 150.0
+  # max_prediction_offset_px — clamp on |predicted - filtered| so a velocity
+  # spike (bad association) cannot fling the aim point past the target
+  # (过冲保护)。按"最长合法外推 coast"取值：客户端 coast 120ms × ~2000px/s
+  # ≈ 240px + 30ms 前导 → 260。跟得上优先：钳制绝不能把真实高速目标的
+  # 预测点拦在半路。
+  max_prediction_offset_px: 260.0
   # Divergence recovery (瞬移快速重锁): if the innovation stays above
   # innovation_reset_px for innovation_reset_frames consecutive updates, the
   # filter re-seeds at the measurement — a within-track dart/step re-locks in
-  # 2 frames instead of dragging the stale trajectory for seconds. 50 px =
-  # 20σ of measurement noise; single-frame outliers never trip it (frames=2).
-  innovation_reset_px: 50.0
+  # 2 frames instead of dragging the stale trajectory for seconds. 40 px = 16σ 测量噪声；锁定状态下匀速运动 innovation≈0，只有真实机动
+  # （急停/瞬移/急转）会触发 —— 而这恰是需要立刻贴measurement重锁的场景。
+  innovation_reset_px: 40.0
   innovation_reset_frames: 2
 
 pid:

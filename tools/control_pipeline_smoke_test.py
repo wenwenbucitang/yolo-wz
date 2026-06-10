@@ -695,6 +695,11 @@ def _test_executor_skips_when_nothing_valid(executor_mod) -> None:
 def _test_limits_surface_parity(mac_exec, win_exec) -> None:
     mac_limits = mac_exec.ExecutorLimits()
     win_limits = win_exec.ExecutorLimits()
+    # max_predict_age_ms is intentionally EXCLUDED from the equality check:
+    # win coasts 120 ms (its server prediction is velocity-extrapolated and
+    # its planner clamps every step to the remaining error, so a long coast
+    # is safe and required for fast targets under motion blur), while
+    # mac-app-C++ keeps the legacy 40 ms. Both must still HAVE the field.
     for field in (
         "max_dx",
         "max_dy",
@@ -704,10 +709,11 @@ def _test_limits_surface_parity(mac_exec, win_exec) -> None:
     ):
         _assert(hasattr(mac_limits, field), f"mac ExecutorLimits missing {field}")
         _assert(hasattr(win_limits, field), f"win ExecutorLimits missing {field}")
-        _assert(
-            getattr(mac_limits, field) == getattr(win_limits, field),
-            f"ExecutorLimits.{field} default mismatch between mac and win",
-        )
+        if field != "max_predict_age_ms":
+            _assert(
+                getattr(mac_limits, field) == getattr(win_limits, field),
+                f"ExecutorLimits.{field} default mismatch between mac and win",
+            )
     # Old motion-shaping knobs must NOT come back without an audit.
     for stale in ("max_accel_px_per_s2", "follow_time_s"):
         _assert(
