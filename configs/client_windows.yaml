@@ -43,18 +43,42 @@ quic:
 
 executor:
   type: dry_run              # dry_run | sendinput. 'hid' = placeholder.
-  # Instant-lock defaults: each frame closes as much of the on-screen error
-  # as the per-frame burst (max_dx/dy) and the long-term px/s budget
-  # (max_rate_px_per_s) permit. No velocity/acceleration smoothing — the
-  # tracking target is fast and short-lived, response time is the priority.
+  # Follow profile: 大误差全速逼近 (instant lock-on beyond snap_radius_px) +
+  # 小误差指数收敛 (first-order approach inside it — mathematically cannot
+  # overshoot) + 静止迟滞死区 (enter at deadzone_px, leave at
+  # deadzone_exit_px — kills the rest-state dither a single threshold has).
   # max_predict_age_ms bounds how long the executor will coast on Kalman
   # predicted points after the last real keypoint; past it the cursor
   # halts rather than drift along a stale trajectory.
   max_dx: 256.0
   max_dy: 256.0
   max_rate_px_per_s: 18000.0
-  deadzone_px: 1.0
+  deadzone_px: 1.0           # rest ENTER threshold (px, radial)
+  deadzone_exit_px: 3.0      # rest LEAVE threshold; gap = no limit-cycle dither
   max_predict_age_ms: 40.0
+  # aim_point: auto = at rest / in slow pursuit follow the server's Kalman-
+  # smoothed predicted point (filters detection noise → cursor parks instead
+  # of buzzing). The trust radius is TIGHT on purpose: the moment
+  # |predicted − head| exceeds it (fast motion, sudden stop, dart) the
+  # executor follows the RAW head, which never leads the target — so Kalman
+  # velocity transients can never sail the cursor past a stopped target.
+  # head = legacy raw-measurement aiming everywhere.
+  aim_point: auto
+  predict_trust_radius_px: 16.0
+  # Two-regime closing profile. snap_radius_px: beyond this, close the whole
+  # excess in one frame (lock-on speed unchanged). smooth_tau_ms: inside it,
+  # close (1 - e^(-dt/τ)) of the remaining error per frame (≈45%/frame at
+  # 60FPS with τ=28ms) — converges in ~90ms with zero overshoot and low-pass
+  # filters residual target noise. Raise τ for softer, lower for snappier.
+  snap_radius_px: 64.0
+  smooth_tau_ms: 28.0
+  # Velocity feed-forward: chase a MOVING aim point at its estimated speed
+  # (EMA over ff_tau_ms) instead of trailing the exponential profile's
+  # equilibrium gap (~20 px @ 600 px/s). The step is hard-clamped to the
+  # remaining error, so feed-forward speeds up pursuit but cannot overshoot.
+  # velocity_ff: gain, 0 disables. ff_tau_ms: velocity estimator smoothing.
+  velocity_ff: 1.0
+  ff_tau_ms: 40.0
   watchdog_ms: 100.0
   max_control_age_ms: 120.0
   hotkey: right_mouse        # hold to engage aim. Names: right_mouse/rmb,

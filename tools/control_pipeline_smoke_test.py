@@ -44,9 +44,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main() -> int:
     server_proto = _import_module(ROOT / "yolo-server", "server.protocol", "server")
-    mac_proto = _import_module(ROOT / "mac-app", "app.protocol", "app")
+    mac_proto = _import_module(ROOT / "mac-app-C++", "app.protocol", "app")
     win_proto = _import_module(ROOT / "win-app", "app.protocol", "app")
-    mac_exec = _import_module(ROOT / "mac-app", "app.executor", "app")
+    mac_exec = _import_module(ROOT / "mac-app-C++", "app.executor", "app")
     win_exec = _import_module(ROOT / "win-app", "app.executor", "app")
 
     _test_protocol_roundtrip(server_proto)
@@ -572,7 +572,14 @@ def _aim_ctx(executor_mod, roi_x=0.0, roi_y=0.0, scale=1.0):
 
 
 def _resolve(executor_mod, control, *, now_s, last_keypoint_ts_s, max_predict_age_ms=40.0):
-    return executor_mod._resolve_target_point(
+    # win-app names it _resolve_target_point (screen px); mac-app-C++ names it
+    # _resolve_target_px (capture px — the native mover applies /scale). With
+    # the roi=0 / scale=1 AimContext used here the two spaces coincide, so the
+    # same assertions pin the shared contract for both.
+    resolve = getattr(executor_mod, "_resolve_target_point", None)
+    if resolve is None:
+        resolve = executor_mod._resolve_target_px
+    return resolve(
         control, _aim_ctx(executor_mod), now_s, last_keypoint_ts_s, max_predict_age_ms
     )
 

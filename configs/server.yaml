@@ -88,6 +88,24 @@ kalman:
   process_noise: 1.0
   measurement_noise: 5.0
   latency_compensation_ms: 30.0   # 0 disables predict-ahead
+  # predict_ahead shaping (anti-overshoot / anti-rest-wander):
+  # vel_deadband_px_per_s — below this speed the velocity is treated as 0 when
+  # extrapolating. A converged filter on a STILL target retains residual noise
+  # velocity; extrapolating it wanders the aim point at rest (光标静止漂移).
+  # 12 px/s is far below intentional motion, so real tracking is untouched.
+  vel_deadband_px_per_s: 12.0
+  # max_prediction_offset_px — clamp on |predicted - filtered| so a one-frame
+  # velocity spike (bad association) cannot fling the aim point past the
+  # target (过冲保护). 150 px @ 30 ms horizon = 5000 px/s, i.e. engages only
+  # on pathological states, never on legitimate motion.
+  max_prediction_offset_px: 150.0
+  # Divergence recovery (瞬移快速重锁): if the innovation stays above
+  # innovation_reset_px for innovation_reset_frames consecutive updates, the
+  # filter re-seeds at the measurement — a within-track dart/step re-locks in
+  # 2 frames instead of dragging the stale trajectory for seconds. 50 px =
+  # 20σ of measurement noise; single-frame outliers never trip it (frames=2).
+  innovation_reset_px: 50.0
+  innovation_reset_frames: 2
 
 pid:
   target_point: head         # PID error = predicted_head - aim_center
@@ -99,6 +117,16 @@ pid:
   ki_y: 0.0
   max_step: 20.0             # symmetric clamp; sets output_limit_x/y = [-max, +max]
   deadzone_px: 3.0
+  # soft_deadzone — subtract deadzone_px from |error| instead of hard-gating.
+  # Removes the output step at the ±deadzone boundary that made a converged
+  # target chatter in/out of the zone (静止极限环抖动). Costs ≈3 px of
+  # steady-state error at speed — negligible vs. loop-latency lag.
+  soft_deadzone: true
+  # d_filter_tau_ms — 1st-order low-pass on the D term. The raw per-frame
+  # error difference differentiates measurement noise straight into dx/dy
+  # buzz; ~20 ms (α≈0.45 @60FPS) keeps damping for real motion, halves the
+  # frame-to-frame noise. 0 = legacy raw derivative.
+  d_filter_tau_ms: 20.0
 
 # Assist zone — separates DETECTION range (the 640 grab) from CONTROL range.
 # The PID output is gated by the active head's distance from the aim center so

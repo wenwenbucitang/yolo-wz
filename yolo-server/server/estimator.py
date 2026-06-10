@@ -9,6 +9,32 @@ class KalmanConfig:
     process_noise: float = 1.0
     measurement_noise: float = 5.0
     latency_compensation: bool = True
+    # ── predict_ahead shaping (anti-overshoot / anti-rest-wander) ────────
+    # vel_deadband_px_per_s: below this speed the velocity is treated as 0
+    # when extrapolating. A converged CV filter on a STILL target keeps a
+    # small nonzero velocity from measurement noise; extrapolating it walks
+    # the aim point around at rest (felt as cursor wander/jitter). 12 px/s
+    # is far below any intentional motion, so real tracking is untouched.
+    vel_deadband_px_per_s: float = 12.0
+    # max_prediction_offset_px: clamp on |predict_ahead - filtered position|.
+    # A single bad association can spike the velocity state; without a clamp
+    # that spike flings the predicted aim point and the cursor overshoots
+    # hard before the filter recovers. 150 px at the default 30 ms horizon
+    # corresponds to 5000 px/s — beyond any legitimate target, so this only
+    # engages on pathological states.
+    max_prediction_offset_px: float = 150.0
+    # ── divergence recovery (innovation gate) ────────────────────────────
+    # A same-track dart/step of ~200 px passes the KeypointFilter (loose by
+    # design) but takes a low-process-noise CV filter SECONDS to re-converge;
+    # the whole time, the published estimate/prediction trails far behind the
+    # real head. If the innovation stays above innovation_reset_px for
+    # innovation_reset_frames consecutive updates, the filter re-seeds at the
+    # measurement (velocity 0, fresh covariance) — instant re-lock, exactly
+    # like the pipeline's track-switch reset but for within-track maneuvers.
+    # 50 px = 20σ of the default measurement noise and ≈3 frame-steps of a
+    # 1000 px/s pan: noise can't trip it, honest fast motion doesn't either.
+    innovation_reset_px: float = 50.0
+    innovation_reset_frames: int = 2
 
 
 @dataclass(slots=True)
@@ -32,18 +58,20 @@ class KalmanEstimator2D:
     in-repo implementation. Swap to filterpy by replacing this class.
     """
 
-    __slots__ = ("config", "_x", "_P", "_last_ts")
+    __slots__ = ("config", "_x", "_P", "_last_ts", "_big_innovation_count")
 
     def __init__(self, config: KalmanConfig | None = None) -> None:
         self.config = config or KalmanConfig()
         self._x = [0.0, 0.0, 0.0, 0.0]
         self._P = _eye4(1000.0)
         self._last_ts: Optional[float] = None
+        self._big_innovation_count = 0
 
     def reset(self) -> None:
         self._x = [0.0, 0.0, 0.0, 0.0]
         self._P = _eye4(1000.0)
         self._last_ts = None
+        self._big_innovation_count = 0
 
     @property
     def has_state(self) -> bool:
@@ -55,6 +83,14 @@ class KalmanEstimator2D:
             self._P = _eye4(self.config.measurement_noise)
             self._last_ts = ts_s
             return Estimate(x_meas, y_meas, 0.0, 0.0)
+
+        if ts_s <= self._last_ts:
+            # Out-of-order / duplicate frame (UDP and QUIC DATAGRAMs can
+            # reorder). Folding it in with the old dt clamp (1 ms) made the
+            # innovation look like a huge instantaneous move → velocity spike
+            # → one-frame aim-point lurch downstream. Time never goes
+            # backwards inside the filter: ignore the stale measurement.
+            return Estimate(self._x[0], self._x[1], self._x[2], self._x[3])
 
         dt = max(1e-3, ts_s - self._last_ts)
         self._last_ts = ts_s
@@ -86,6 +122,24 @@ class KalmanEstimator2D:
         ]
         y0 = x_meas - x_pred[0]
         y1 = y_meas - x_pred[1]
+
+        # Divergence recovery: a sustained huge innovation means the state is
+        # simply wrong (within-track dart / step the loose KeypointFilter let
+        # through). Re-seed at the measurement instead of dragging the old
+        # trajectory toward it over seconds. One-frame spikes (count==1) still
+        # take the normal update below — single outliers belong to the filter
+        # upstream, not to a hard reset.
+        gate = self.config.innovation_reset_px
+        if gate > 0.0 and (y0 * y0 + y1 * y1) ** 0.5 > gate:
+            self._big_innovation_count += 1
+            if self._big_innovation_count >= max(1, self.config.innovation_reset_frames):
+                self._x = [x_meas, y_meas, 0.0, 0.0]
+                self._P = _eye4(self.config.measurement_noise)
+                self._big_innovation_count = 0
+                return Estimate(x_meas, y_meas, 0.0, 0.0)
+        else:
+            self._big_innovation_count = 0
+
         self._x = [
             x_pred[0] + K[0][0] * y0 + K[0][1] * y1,
             x_pred[1] + K[1][0] * y0 + K[1][1] * y1,
@@ -108,11 +162,31 @@ class KalmanEstimator2D:
             return Estimate(0.0, 0.0, 0.0, 0.0)
         if not self.config.latency_compensation:
             dt_s = 0.0
+        vx, vy = self._x[2], self._x[3]
+        # Radial velocity deadband: a converged filter on a STILL target keeps
+        # residual noise velocity; extrapolating it wanders the aim at rest.
+        # Radial (not per-axis) so slow diagonal motion isn't axis-snapped.
+        speed = (vx * vx + vy * vy) ** 0.5
+        if speed < max(0.0, self.config.vel_deadband_px_per_s):
+            vx = 0.0
+            vy = 0.0
+        ox = dt_s * vx
+        oy = dt_s * vy
+        # Offset clamp: bound how far a (possibly corrupted) velocity state
+        # can fling the prediction past the filtered position. Scales the
+        # vector, preserving direction.
+        limit = self.config.max_prediction_offset_px
+        if limit > 0.0:
+            mag = (ox * ox + oy * oy) ** 0.5
+            if mag > limit:
+                scale = limit / mag
+                ox *= scale
+                oy *= scale
         return Estimate(
-            self._x[0] + dt_s * self._x[2],
-            self._x[1] + dt_s * self._x[3],
-            self._x[2],
-            self._x[3],
+            self._x[0] + ox,
+            self._x[1] + oy,
+            vx,
+            vy,
         )
 
 

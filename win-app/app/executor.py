@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -11,23 +12,42 @@ from .protocol import ControlPacket
 
 @dataclass(slots=True)
 class ExecutorLimits:
-    """Per-frame motion bounds for the direct cursor path.
+    """Motion bounds + follow shaping for the direct cursor path.
 
-    Design: this stack prioritises *instant lock-on* over smoothness. We
-    apply only the bare minimum that prevents OS-level glitches:
+    Design goals, in priority order: 稳 (stable lock), 快 (fast acquisition),
+    不过冲 (never sail past the target), 不抖 (no buzz at rest). The previous
+    build closed 100% of the measured error every frame, which made raw
+    keypoint noise (σ≈2–8 px at 60 Hz) go straight to `SetCursorPos` as
+    visible jitter. The shaping below keeps the lock-on speed for large
+    errors and converges asymptotically near the target:
 
       * `max_dx` / `max_dy` — single-frame burst clamp so one delayed packet
-        cannot teleport the cursor across the screen.
+        cannot teleport the cursor across the screen (applied direction-
+        preserving: the step vector is scaled, not per-axis chopped).
       * `max_rate_px_per_s` — long-term px/s budget so a stream of large
-        deltas cannot saturate `SetCursorPos` faster than the OS can render.
-      * `deadzone_px` — silence sub-pixel jitter at rest.
-      * `max_predict_age_ms` — how long the executor is willing to coast on
-        Kalman-predicted points after the last real keypoint was seen. Past
-        this the executor halts rather than drift along a stale trajectory.
-
-    There is intentionally NO velocity / acceleration / follow-time state:
-    every frame we close as much of the measured error as the burst and
-    rate clamps allow.
+        deltas cannot saturate `SetCursorPos` faster than the OS renders.
+      * `deadzone_px` / `deadzone_exit_px` — hysteresis pair: once the error
+        falls to `deadzone_px` the cursor RESTS, and stays at rest until the
+        error exceeds `deadzone_exit_px`. A single threshold dithers when
+        noise straddles it; the gap kills that limit cycle outright.
+      * `snap_radius_px` / `smooth_tau_ms` — two-regime closing profile.
+        Beyond the snap radius the step closes everything except an
+        exponentially-shrinking tail (instant lock-on preserved); inside it
+        the step is `error · (1 − e^(−dt/τ))` — a first-order approach that
+        is mathematically incapable of overshoot and low-passes residual
+        target noise with time constant τ. The profile is continuous at the
+        boundary and frame-rate independent.
+      * `aim_point` — "auto" follows the server's Kalman-smoothed,
+        latency-compensated point (`predicted_x/y`) whenever the packet
+        carries one near the measured head, falling back to the raw head
+        otherwise (and on old servers that only fill it on hold frames).
+        "head" = legacy raw-measurement aiming.
+      * `predict_trust_radius_px` — `auto` only trusts the prediction while
+        it stays within this distance of the measured head; a diverged or
+        spiking Kalman state can therefore never drag the cursor away.
+      * `max_predict_age_ms` — how long the executor coasts on predicted
+        points after the last real keypoint. Past it, halt; never drift on
+        a stale trajectory.
     """
 
     max_dx: float = 256.0
@@ -35,6 +55,28 @@ class ExecutorLimits:
     max_rate_px_per_s: float = 18000.0
     deadzone_px: float = 1.0
     max_predict_age_ms: float = 40.0
+    aim_point: str = "auto"
+    # Trust radius is deliberately TIGHT (≈5σ of keypoint noise). The
+    # smoothed prediction is only wanted at rest / slow pursuit, where it
+    # parks the cursor instead of buzzing on raw noise. The moment the
+    # target moves fast, stops, or darts, |predicted − head| exceeds this
+    # and the executor follows the RAW head — which never leads the target,
+    # so the Kalman velocity transient (slow decay after a stop) can never
+    # sail the cursor past the mark. Closed-loop sim: trust=64 let a
+    # post-stop transient drag the cursor ~150 px past a stopped target;
+    # trust=16 eliminates it while keeping rest behaviour parked.
+    predict_trust_radius_px: float = 16.0
+    snap_radius_px: float = 64.0
+    smooth_tau_ms: float = 28.0
+    deadzone_exit_px: float = 3.0
+    # Velocity feed-forward gain (0 disables). The planner estimates the aim
+    # point's own velocity (EMA over `ff_tau_ms`) and adds `gain·v̂·dt` to the
+    # step so a moving target is chased at its speed instead of trailing by
+    # the exponential profile's equilibrium gap (~20 px at 600 px/s). The
+    # combined step is HARD-CLAMPED to the remaining error, so feed-forward
+    # can accelerate convergence but mathematically cannot overshoot.
+    velocity_ff: float = 1.0
+    ff_tau_ms: float = 40.0
 
 
 @dataclass(slots=True)
@@ -71,6 +113,187 @@ class DryRunExecutor:
         return
 
 
+class FollowPlanner:
+    """Pure (OS-free) per-frame step planner — the testable core of the
+    cursor follow behaviour.
+
+    Holds the hysteresis rest state, the sub-pixel residual carry, and the
+    rate-budget clock. `plan()` maps a screen-pixel error vector to an
+    integer cursor step obeying every limit in `ExecutorLimits`.
+
+    Invariants (unit-tested):
+      * |step| never exceeds |error|  → a static target is never overshot,
+        even with velocity feed-forward active (the FF sum is clamped to the
+        remaining error before any other limit).
+      * step is (0,0) while resting inside the hysteresis deadzone.
+      * |step| ≤ rate budget and the burst clamps, direction preserved.
+      * fractional pixels are carried, not dropped, so slow drifts still
+        move the cursor instead of rounding to zero forever.
+    """
+
+    __slots__ = (
+        "limits",
+        "_resting",
+        "_residual_x",
+        "_residual_y",
+        "_last_ts_s",
+        "_last_error_x",
+        "_last_error_y",
+        "_last_step_x",
+        "_last_step_y",
+        "_ff_vx",
+        "_ff_vy",
+    )
+
+    def __init__(self, limits: ExecutorLimits) -> None:
+        self.limits = limits
+        self._resting = False
+        self._residual_x = 0.0
+        self._residual_y = 0.0
+        self._last_ts_s: Optional[float] = None
+        self._last_error_x = 0.0
+        self._last_error_y = 0.0
+        self._last_step_x = 0.0
+        self._last_step_y = 0.0
+        self._ff_vx = 0.0
+        self._ff_vy = 0.0
+
+    def reset(self) -> None:
+        self._resting = False
+        self._residual_x = 0.0
+        self._residual_y = 0.0
+        self._last_ts_s = None
+        self._last_error_x = 0.0
+        self._last_error_y = 0.0
+        self._last_step_x = 0.0
+        self._last_step_y = 0.0
+        self._ff_vx = 0.0
+        self._ff_vy = 0.0
+
+    def plan(self, error_x: float, error_y: float, now_s: float) -> tuple[int, int]:
+        lim = self.limits
+        dist = math.hypot(error_x, error_y)
+
+        # Hysteresis rest: enter at deadzone_px, leave at deadzone_exit_px.
+        # While resting, drop residuals and the FF velocity — both are noise.
+        enter = max(0.0, lim.deadzone_px)
+        exit_ = max(enter, lim.deadzone_exit_px)
+        if self._resting:
+            if dist <= exit_:
+                self._park(now_s)
+                return 0, 0
+            self._resting = False
+        elif dist <= enter:
+            self._resting = True
+            self._park(now_s)
+            return 0, 0
+
+        # Frame dt (rate budget + smoothing fraction), clamped so a stall
+        # can't burst and a duplicate timestamp can't divide by zero.
+        first_frame = self._last_ts_s is None
+        if first_frame:
+            dt = 1.0 / 60.0
+        else:
+            dt = min(0.1, max(1e-3, now_s - self._last_ts_s))
+        self._last_ts_s = now_s
+
+        # Aim-point velocity estimate (for feed-forward). The aim point's
+        # frame-to-frame displacement is reconstructable without extra state
+        # from the caller:  Δaim = (error_t − error_{t−1}) + step_{t−1}
+        # (the cursor moved by step_{t−1} between the two error samples).
+        if lim.velocity_ff > 0.0 and not first_frame:
+            aim_dx = (error_x - self._last_error_x) + self._last_step_x
+            aim_dy = (error_y - self._last_error_y) + self._last_step_y
+            ff_tau = max(1e-3, lim.ff_tau_ms / 1000.0)
+            alpha = 1.0 - math.exp(-dt / ff_tau)
+            self._ff_vx += alpha * (aim_dx / dt - self._ff_vx)
+            self._ff_vy += alpha * (aim_dy / dt - self._ff_vy)
+        self._last_error_x = error_x
+        self._last_error_y = error_y
+
+        # Two-regime closing profile, continuous at snap_radius_px:
+        #   dist ≤ snap : step = dist·frac            (exponential approach)
+        #   dist > snap : step = (dist − snap) + snap·frac   (close the excess
+        #                 outright, ease the final snap_radius)
+        # frac < 1 ⇒ step < dist in both regimes ⇒ no overshoot, ever.
+        tau = max(1e-3, lim.smooth_tau_ms / 1000.0)
+        frac = 1.0 - math.exp(-dt / tau)
+        snap = max(0.0, lim.snap_radius_px)
+        if dist <= snap or snap <= 0.0:
+            step_len = dist * frac
+        else:
+            step_len = (dist - snap) + snap * frac
+
+        if dist <= 0.0:
+            self._last_step_x = 0.0
+            self._last_step_y = 0.0
+            return 0, 0
+        scale = step_len / dist
+        sx = error_x * scale
+        sy = error_y * scale
+
+        # Velocity feed-forward: chase a moving aim point at its own speed
+        # instead of trailing at the profile's equilibrium gap. The combined
+        # step is clamped to the REMAINING ERROR right below, so this can
+        # only accelerate convergence — never push past the aim point. After
+        # a sudden stop the EMA velocity decays within ~2 frames, and every
+        # intermediate step still lands at-or-before the (now static) target.
+        if lim.velocity_ff > 0.0:
+            sx += lim.velocity_ff * self._ff_vx * dt
+            sy += lim.velocity_ff * self._ff_vy * dt
+            mag = math.hypot(sx, sy)
+            if mag > dist:
+                k = dist / mag
+                sx *= k
+                sy *= k
+
+        # Long-term rate budget (direction preserving).
+        cap = lim.max_rate_px_per_s * dt
+        mag = math.hypot(sx, sy)
+        if cap > 0.0 and mag > cap:
+            k = cap / mag
+            sx *= k
+            sy *= k
+
+        # Direction-preserving burst clamp.
+        burst = 1.0
+        if lim.max_dx > 0.0 and abs(sx) > lim.max_dx:
+            burst = min(burst, lim.max_dx / abs(sx))
+        if lim.max_dy > 0.0 and abs(sy) > lim.max_dy:
+            burst = min(burst, lim.max_dy / abs(sy))
+        sx *= burst
+        sy *= burst
+
+        self._last_step_x = sx
+        self._last_step_y = sy
+
+        # Sub-pixel residual carry → integer cursor step.
+        sx += self._residual_x
+        sy += self._residual_y
+        ix = int(round(sx))
+        iy = int(round(sy))
+        self._residual_x = sx - ix
+        self._residual_y = sy - iy
+        return ix, iy
+
+    def _park(self, now_s: float) -> None:
+        """Shared rest bookkeeping: clear sub-pixel noise and FF velocity so
+        waking from rest starts clean instead of replaying stale momentum.
+        `_last_ts_s = None` makes the wake frame a "first frame": nominal dt
+        and — crucially — no FF velocity sample across the rest gap (the
+        parked error history is not a motion observation)."""
+        del now_s  # rest breaks the timing chain on purpose
+        self._residual_x = 0.0
+        self._residual_y = 0.0
+        self._ff_vx = 0.0
+        self._ff_vy = 0.0
+        self._last_step_x = 0.0
+        self._last_step_y = 0.0
+        self._last_ts_s = None
+        self._last_error_x = 0.0
+        self._last_error_y = 0.0
+
+
 class MouseInput(ctypes.Structure):
     _fields_ = [
         ("dx", wintypes.LONG),
@@ -90,16 +313,21 @@ class Input(ctypes.Structure):
 
 
 class WindowsSendInputExecutor:
-    """Steers the Windows cursor directly toward the detected head.
+    """Steers the Windows cursor toward the detected head.
 
-    Whenever the server reports `keypoint_valid=True` we lock onto the
-    measured `head_x/head_y`. When the keypoint drops out for a few frames
-    we coast on `predicted_x/predicted_y` (Kalman one-step-ahead), but only
-    while the last fresh measurement is younger than `max_predict_age_ms`
-    — after that the executor halts rather than drift on stale state.
+    Aim point: with `aim_point="auto"` (default) the executor follows the
+    server's Kalman-smoothed, latency-compensated `predicted_x/y` whenever
+    the packet carries one within `predict_trust_radius_px` of the measured
+    head — detection noise is filtered server-side, and the fresh→hold
+    transition follows ONE continuous trajectory instead of stuttering
+    between raw and predicted points. It falls back to the raw head when the
+    prediction is absent (old servers) or diverged.
 
-    There is no velocity / acceleration state. Each frame closes as much
-    of the screen-pixel error as the burst clamp and rate budget allow.
+    Motion: `FollowPlanner` — full-speed approach beyond `snap_radius_px`
+    (instant lock-on), first-order exponential convergence inside it (no
+    overshoot by construction), hysteresis deadzone at rest (no dither),
+    sub-pixel residual carry (no rounding stall), plus the burst and px/s
+    clamps.
 
     Uses `SetCursorPos` for the actual move: it writes absolute screen
     coordinates and bypasses the OS pointer-acceleration curve that
@@ -111,7 +339,7 @@ class WindowsSendInputExecutor:
 
     def __init__(self, limits: ExecutorLimits | None = None) -> None:
         self.limits = limits or ExecutorLimits()
-        self._last_apply_ts_s: Optional[float] = None
+        self._planner = FollowPlanner(self.limits)
         self._last_keypoint_ts_s: Optional[float] = None
         self._aim_ctx: Optional[AimContext] = None
         self._user32 = ctypes.windll.user32
@@ -127,8 +355,14 @@ class WindowsSendInputExecutor:
             return
 
         now = time.perf_counter()
-        resolved, self._last_keypoint_ts_s = _resolve_target_point(
-            control, ctx, now, self._last_keypoint_ts_s, self.limits.max_predict_age_ms
+        resolved, self._last_keypoint_ts_s = _select_aim_point(
+            control,
+            ctx,
+            now,
+            self._last_keypoint_ts_s,
+            self.limits.max_predict_age_ms,
+            aim_point=self.limits.aim_point,
+            predict_trust_radius_px=self.limits.predict_trust_radius_px,
         )
         if resolved is None:
             return
@@ -137,32 +371,13 @@ class WindowsSendInputExecutor:
         point = wintypes.POINT()
         if not self._user32.GetCursorPos(ctypes.byref(point)):
             return
-        dx = target_x - point.x
-        dy = target_y - point.y
-
-        dx = max(-self.limits.max_dx, min(self.limits.max_dx, dx))
-        dy = max(-self.limits.max_dy, min(self.limits.max_dy, dy))
-        if abs(dx) < self.limits.deadzone_px:
-            dx = 0.0
-        if abs(dy) < self.limits.deadzone_px:
-            dy = 0.0
-
-        if self._last_apply_ts_s is not None:
-            dt = max(1e-3, now - self._last_apply_ts_s)
-            cap = self.limits.max_rate_px_per_s * dt
-            dx = max(-cap, min(cap, dx))
-            dy = max(-cap, min(cap, dy))
-        self._last_apply_ts_s = now
-
-        if dx == 0.0 and dy == 0.0:
+        dx, dy = self._planner.plan(target_x - point.x, target_y - point.y, now)
+        if dx == 0 and dy == 0:
             return
-
-        new_x = int(round(point.x + dx))
-        new_y = int(round(point.y + dy))
-        self._user32.SetCursorPos(new_x, new_y)
+        self._user32.SetCursorPos(point.x + dx, point.y + dy)
 
     def stop(self) -> None:
-        self._last_apply_ts_s = None
+        self._planner.reset()
         self._last_keypoint_ts_s = None
 
 
@@ -173,7 +388,8 @@ def _resolve_target_point(
     last_keypoint_ts_s: Optional[float],
     max_predict_age_ms: float,
 ) -> tuple[Optional[tuple[float, float]], Optional[float]]:
-    """Pick the control point and update the freshness anchor.
+    """Pick the control point and update the freshness anchor (legacy /
+    `aim_point="head"` rule — also the fallback core of `_select_aim_point`).
 
     Priority is deliberate: a fresh `keypoint_valid` measurement ALWAYS
     beats any prediction the server emitted. Predictions are accepted
@@ -197,3 +413,53 @@ def _resolve_target_point(
         screen_y = (ctx.roi_y + control.predicted_y) / ctx.scale
         return (screen_x, screen_y), last_keypoint_ts_s
     return None, last_keypoint_ts_s
+
+
+def _select_aim_point(
+    control: ControlPacket,
+    ctx: AimContext,
+    now_s: float,
+    last_keypoint_ts_s: Optional[float],
+    max_predict_age_ms: float,
+    *,
+    aim_point: str = "auto",
+    predict_trust_radius_px: float = 16.0,
+) -> tuple[Optional[tuple[float, float]], Optional[float]]:
+    """Aim-point selection with the "auto" smoothing upgrade.
+
+    "head" → exactly `_resolve_target_point` (raw measurement aiming).
+
+    "auto" → on a fresh-keypoint frame, prefer the server's Kalman-smoothed
+    + latency-compensated `predicted_x/y` when the packet carries one (new
+    servers fill it on every track frame) AND it lies within
+    `predict_trust_radius_px` of the measured head. Detection noise is then
+    absorbed by the server filter instead of buzzing the cursor, and the
+    fresh→hold handover follows one continuous trajectory. The freshness
+    anchor still updates on every fresh keypoint, and hold frames keep the
+    exact legacy age-gated behaviour — so the safety contract (never coast
+    past `max_predict_age_ms`) is unchanged. Old servers leave predicted_x/y
+    at 0 on fresh frames, which fails the trust check and falls back to the
+    raw head: fully backward compatible.
+    """
+    if aim_point != "auto" or not control.keypoint_valid:
+        return _resolve_target_point(
+            control, ctx, now_s, last_keypoint_ts_s, max_predict_age_ms
+        )
+
+    has_prediction = (
+        control.prediction_valid
+        or control.predicted_x != 0.0
+        or control.predicted_y != 0.0
+    )
+    if has_prediction:
+        offset = math.hypot(
+            control.predicted_x - control.head_x,
+            control.predicted_y - control.head_y,
+        )
+        if offset <= max(0.0, predict_trust_radius_px):
+            screen_x = (ctx.roi_x + control.predicted_x) / ctx.scale
+            screen_y = (ctx.roi_y + control.predicted_y) / ctx.scale
+            return (screen_x, screen_y), now_s
+    screen_x = (ctx.roi_x + control.head_x) / ctx.scale
+    screen_y = (ctx.roi_y + control.head_y) / ctx.scale
+    return (screen_x, screen_y), now_s

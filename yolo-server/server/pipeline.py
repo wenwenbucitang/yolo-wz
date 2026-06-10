@@ -347,13 +347,27 @@ class InferencePipeline:
             mode = "lost"
             pid_step = PidStep(0.0, 0.0, 0.0, 0.0)
         else:
-            pid_step = self.controller.step(ahead.x, ahead.y, aim_x, aim_y)
+            pid_step = self.controller.step(ahead.x, ahead.y, aim_x, aim_y, dt_s=dt_s)
             mode = "track"
             if self.config.assist_zone_enabled:
                 # Gate the PID output by the active head's distance from the
                 # aim center: full authority near center, tapering to 0 past
                 # the outer radius. Detection range (640) ≠ control range.
                 pid_step = self._apply_assist_zone(pid_step, ahead, aim_x, aim_y, dt_s)
+            # The smoothed, latency-compensated aim point is published on
+            # EVERY track frame, not just hold frames. The Windows client
+            # aims the cursor at a point (not at dx/dy); giving it only the
+            # raw per-frame keypoint meant every pixel of detection noise
+            # went straight to SetCursorPos. With predicted_x/y always
+            # available, the client can follow the Kalman output — same
+            # trajectory on fresh and hold frames, no stutter at the
+            # boundary between the two. `prediction_valid` keeps its
+            # original, narrower meaning ("this frame is a coast/hold
+            # frame") so existing age-gating logic is untouched.
+            predicted_x = ahead.x
+            predicted_y = ahead.y
+            predicted_vx = ahead.vx
+            predicted_vy = ahead.vy
             if not keypoint_valid:
                 # Server is holding the cursor on the predicted head this
                 # frame. Surface it both as a counter (so the new "no per-
@@ -363,10 +377,6 @@ class InferencePipeline:
                 # on it — valid=true is enough to keep executing).
                 self.metrics.increment("prediction_hold_count")
                 prediction_valid = True
-                predicted_x = ahead.x
-                predicted_y = ahead.y
-                predicted_vx = ahead.vx
-                predicted_vy = ahead.vy
 
         control_end = now_ns()
         send_ns = control_end

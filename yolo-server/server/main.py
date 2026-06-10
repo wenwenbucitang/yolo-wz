@@ -166,6 +166,8 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         ki_y=float(cfg_get(config, "pid.ki_y", ki) if raw.ki is None else raw.ki),
         max_step=float(cfg_resolve(raw.max_step, config, "pid.max_step", 20.0)),
         deadzone=float(cfg_resolve(raw.deadzone, config, "pid.deadzone_px", 3.0)),
+        pid_soft_deadzone=bool(cfg_get(config, "pid.soft_deadzone", True)),
+        pid_d_filter_tau_ms=float(cfg_get(config, "pid.d_filter_tau_ms", 20.0)),
         tracker_type=tracker_type,
         track_thresh=float(cfg_resolve(raw.track_thresh, config, "tracker.track_thresh", 0.5)),
         track_high_thresh=float(
@@ -194,6 +196,18 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         ),
         kalman_measurement_noise=float(
             cfg_resolve(raw.kalman_measurement_noise, config, "kalman.measurement_noise", 5.0)
+        ),
+        kalman_vel_deadband=float(
+            cfg_get(config, "kalman.vel_deadband_px_per_s", 12.0)
+        ),
+        kalman_max_prediction_offset=float(
+            cfg_get(config, "kalman.max_prediction_offset_px", 150.0)
+        ),
+        kalman_innovation_reset_px=float(
+            cfg_get(config, "kalman.innovation_reset_px", 50.0)
+        ),
+        kalman_innovation_reset_frames=int(
+            cfg_get(config, "kalman.innovation_reset_frames", 2)
         ),
         latency_comp_ms=float(
             cfg_resolve(raw.latency_comp_ms, config, "kalman.latency_compensation_ms", 30.0)
@@ -247,6 +261,10 @@ def main() -> None:
         KalmanConfig(
             process_noise=args.kalman_process_noise,
             measurement_noise=args.kalman_measurement_noise,
+            vel_deadband_px_per_s=args.kalman_vel_deadband,
+            max_prediction_offset_px=args.kalman_max_prediction_offset,
+            innovation_reset_px=args.kalman_innovation_reset_px,
+            innovation_reset_frames=args.kalman_innovation_reset_frames,
         )
     )
     controller = PidController(
@@ -260,6 +278,8 @@ def main() -> None:
             output_limit_x=(-args.max_step, args.max_step),
             output_limit_y=(-args.max_step, args.max_step),
             deadzone_px=args.deadzone,
+            soft_deadzone=args.pid_soft_deadzone,
+            d_filter_tau_ms=args.pid_d_filter_tau_ms,
         )
     )
     metrics = MetricsRegistry(METRIC_SPECS)

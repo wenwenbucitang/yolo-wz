@@ -84,6 +84,17 @@ class RunConfig:
     max_rate: float = 18000.0
     deadzone_px: float = 1.0
     max_predict_age_ms: float = 40.0
+    # Follow shaping (see ExecutorLimits): aim at the server-smoothed point,
+    # snap fast beyond snap_radius_px, converge exponentially inside it,
+    # hysteresis deadzone at rest. Defaults keep lock-on speed while removing
+    # cursor jitter and overshoot.
+    aim_point: str = "auto"
+    predict_trust_radius_px: float = 16.0
+    snap_radius_px: float = 64.0
+    smooth_tau_ms: float = 28.0
+    deadzone_exit_px: float = 3.0
+    velocity_ff: float = 1.0
+    ff_tau_ms: float = 40.0
     watchdog_ms: float = 100.0
     max_control_age_ms: float = 120.0
     metrics_interval_s: float = 2.0
@@ -193,6 +204,15 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
         max_predict_age_ms=float(
             cfg_resolve(raw.max_predict_age_ms, config, "executor.max_predict_age_ms", 40.0)
         ),
+        aim_point=str(cfg_get(config, "executor.aim_point", "auto")),
+        predict_trust_radius_px=float(
+            cfg_get(config, "executor.predict_trust_radius_px", 16.0)
+        ),
+        snap_radius_px=float(cfg_get(config, "executor.snap_radius_px", 64.0)),
+        smooth_tau_ms=float(cfg_get(config, "executor.smooth_tau_ms", 28.0)),
+        deadzone_exit_px=float(cfg_get(config, "executor.deadzone_exit_px", 3.0)),
+        velocity_ff=float(cfg_get(config, "executor.velocity_ff", 1.0)),
+        ff_tau_ms=float(cfg_get(config, "executor.ff_tau_ms", 40.0)),
         watchdog_ms=float(cfg_resolve(raw.watchdog_ms, config, "executor.watchdog_ms", 100.0)),
         max_control_age_ms=float(
             cfg_resolve(raw.max_control_age_ms, config, "executor.max_control_age_ms", 120.0)
@@ -262,12 +282,22 @@ def run(
     else:
         transport_cls = TcpClient if cfg.protocol == "tcp" else UdpClient
         transport = transport_cls(cfg.server, cfg.video_port, cfg.control_port)
+    aim_point = cfg.aim_point if cfg.aim_point in ("auto", "head") else "auto"
+    if cfg.aim_point not in ("auto", "head"):
+        log(f"[config] executor.aim_point={cfg.aim_point!r} unknown; using 'auto'")
     limits = ExecutorLimits(
         max_dx=cfg.max_dx,
         max_dy=cfg.max_dy,
         max_rate_px_per_s=cfg.max_rate,
         deadzone_px=cfg.deadzone_px,
         max_predict_age_ms=cfg.max_predict_age_ms,
+        aim_point=aim_point,
+        predict_trust_radius_px=cfg.predict_trust_radius_px,
+        snap_radius_px=cfg.snap_radius_px,
+        smooth_tau_ms=cfg.smooth_tau_ms,
+        deadzone_exit_px=cfg.deadzone_exit_px,
+        velocity_ff=cfg.velocity_ff,
+        ff_tau_ms=cfg.ff_tau_ms,
     )
     executor = WindowsSendInputExecutor(limits) if cfg.execute else DryRunExecutor()
     metrics = MetricsRegistry(CLIENT_METRICS)

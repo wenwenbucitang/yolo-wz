@@ -81,13 +81,13 @@ def main() -> int:
     _assert(win_cfg.execute is False, "windows default config must stay dry-run")
     _assert(win_cfg.hotkey == "right_mouse", "windows default hotkey should be right_mouse")
 
-    mac = _import_with_path(ROOT / "mac-app", "app.main", "app")
+    mac = _import_with_path(ROOT / "mac-app-C++", "app.main", "app")
     _assert("PIL" not in sys.modules, "mac app.main import should not import PIL")
     mac_args = mac.build_effective_args(
         mac.parse_args(
             [
                 "--config",
-                str(ROOT / "configs/client_mac.yaml"),
+                str(ROOT / "configs/client_mac_C++.yaml"),
                 "--fps",
                 "88",
                 "--control-port",
