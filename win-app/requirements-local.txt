@@ -1,0 +1,21 @@
+# Dependencies for LOCAL in-process inference mode (config `local.enabled`,
+# see configs/client_windows.yaml). Local mode embeds yolo-server's
+# detector → tracker → Kalman → PID pipeline inside the client process
+# (app/local_pipeline.py), so it needs the same inference stack the remote
+# server uses — pulled from the server's own requirements file to stay in sync.
+#
+#   py -m pip install -r requirements-local.txt
+#
+# Layout assumption: the monorepo checkout (win-app/ and yolo-server/ as
+# siblings). Without local deps installed the client still runs — local
+# startup fails cleanly and falls back to the remote server.
+#
+# GPU note (important for 60 FPS): a plain `pip install torch` on Windows
+# installs the CPU wheel, which cannot hold 640×640 pose inference at frame
+# rate. On an NVIDIA box install the CUDA build FIRST, picking the cu### index
+# that matches your driver from https://pytorch.org/get-started/locally/ e.g.:
+#   py -m pip install torch --index-url https://download.pytorch.org/whl/cu128
+# then install this file; ultralytics reuses the already-installed torch.
+
+-r requirements.txt
+-r ../yolo-server/requirements.txt

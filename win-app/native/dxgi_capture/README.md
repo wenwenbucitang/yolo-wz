@@ -15,8 +15,8 @@ DXGI".
 
 ## ABI
 
-Flat C ABI (`dxgi_capture.h`), loaded from Python with `ctypes.CDLL` — matching
-the project convention in `mac-app-C++/C++_executor` (not pybind11). Surface:
+Flat C ABI (`dxgi_capture.h`), loaded from Python with `ctypes.CDLL` — the
+project's native-integration convention (not pybind11). Surface:
 `dxgi_capture_create / _grab / _destroy / _last_error`. The grab returns
 `DXGI_CAP_OK` (fresh), `DXGI_CAP_REUSE` (no new frame — DDA only emits on desktop
 change), `DXGI_CAP_NODATA` (nothing yet), or `DXGI_CAP_ERROR` (caller falls back).

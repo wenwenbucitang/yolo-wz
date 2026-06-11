@@ -64,6 +64,19 @@ class RunConfig:
     video_port: int
     control_port: int
     protocol: str = "tcp"
+    # ── Local in-process inference (本地直跑) ───────────────────────────
+    # When True, the client builds yolo-server's detector/tracker/Kalman/PID
+    # pipeline IN-PROCESS (app/local_pipeline.py) and skips the network
+    # entirely; `server`/ports/`protocol` above are then only used as the
+    # automatic REMOTE FALLBACK if local startup fails (missing torch/
+    # ultralytics, missing weights, no yolo-server checkout, …).
+    local_enabled: bool = False
+    # Path to the server-side YAML (model/tracker/Kalman/PID tuning). None =
+    # auto-discover the repo's configs/server.yaml next to this checkout.
+    local_server_config: Optional[str] = None
+    # Path to the yolo-server checkout. None = auto-discover the monorepo
+    # sibling (<repo>/yolo-server) or an installed `server` package.
+    local_server_dir: Optional[str] = None
     fps: float = 30.0
     jpeg_quality: int = 72
     roi: Optional[tuple[int, int, int, int]] = None
@@ -119,6 +132,23 @@ LogFn = Callable[[str], None]
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Windows vision-control client")
     parser.add_argument("--config", help="YAML config path; CLI values override it")
+    parser.add_argument(
+        "--mode",
+        choices=("local", "remote"),
+        help=(
+            "local = run the yolo-server pipeline in-process (no network; "
+            "remote settings become the fallback). remote = classic "
+            "client/server over --protocol. Default: config local.enabled"
+        ),
+    )
+    parser.add_argument(
+        "--local-server-config",
+        help="server-side YAML for local mode (default: auto-discover configs/server.yaml)",
+    )
+    parser.add_argument(
+        "--local-server-dir",
+        help="yolo-server checkout for local mode (default: auto-discover the monorepo sibling)",
+    )
     parser.add_argument("--protocol", choices=("udp", "tcp", "quic"))
     parser.add_argument("--quic-server-name", help="SNI / cert CN for QUIC TLS (default: --server)")
     parser.add_argument("--quic-ca-file", help="PEM CA bundle to verify QUIC server cert")
@@ -190,6 +220,12 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
         print(f"[config] capture.method={capture_method!r} is not implemented; using dxgi")
         capture_method = "dxgi"
 
+    # --mode CLI > local.enabled YAML > default remote (False).
+    if raw.mode is not None:
+        local_enabled = raw.mode == "local"
+    else:
+        local_enabled = bool(cfg_get(config, "local.enabled", False))
+
     return RunConfig(
         server=cfg_resolve(raw.server, config, "network.server_ip", "127.0.0.1"),
         video_port=int(cfg_resolve(raw.video_port, config, "network.video_port", 5000)),
@@ -241,6 +277,69 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
         quic_max_datagram_size=int(
             cfg_resolve(raw.quic_max_datagram_size, config, "quic.max_datagram_size", 1100)
         ),
+        local_enabled=local_enabled,
+        local_server_config=_resolve_path(
+            cfg_resolve(raw.local_server_config, config, "local.server_config", None),
+            raw.config,
+        ),
+        local_server_dir=_resolve_path(
+            cfg_resolve(raw.local_server_dir, config, "local.server_dir", None),
+            raw.config,
+        ),
+    )
+
+
+def _create_transport(cfg: RunConfig, log: LogFn = print) -> tuple[object, str]:
+    """Build the frame→control backend for this session.
+
+    Returns ``(transport, description)``. Order of preference:
+
+      1. ``cfg.local_enabled`` → in-process pipeline (app/local_pipeline.py):
+         capture, inference, and execution all on this machine, zero network.
+      2. Remote transport per ``cfg.protocol`` (quic/tcp/udp) — also the
+         automatic FALLBACK when local startup fails for any reason (missing
+         ultralytics/torch/weights/yolo-server, bad config…). 保留远程模式
+         作为 fallback: the failure is logged and the session still comes up.
+
+    All transports share one duck-typed surface (start / send_video /
+    get_control / pop_control / last_control_ts_ns / close), so callers never
+    branch on the mode again after this point.
+    """
+    if cfg.local_enabled:
+        try:
+            from . import local_pipeline
+
+            transport = local_pipeline.build_local_transport(
+                cfg.local_server_config,
+                cfg.local_server_dir,
+                log=log,
+            )
+            return transport, "local in-process pipeline"
+        except Exception as exc:  # noqa: BLE001 — any init failure ⇒ remote fallback
+            log(
+                f"[local] in-process pipeline unavailable ({exc}); "
+                f"falling back to remote {cfg.protocol} → {cfg.server}:{cfg.video_port}"
+            )
+
+    if cfg.protocol == "quic":
+        from .transport_quic import QuicClient
+
+        return (
+            QuicClient(
+                cfg.server,
+                cfg.video_port,
+                cfg.control_port,
+                server_name=cfg.quic_server_name or cfg.server,
+                ca_file=cfg.quic_ca_file,
+                insecure=cfg.quic_insecure,
+                max_datagram_size=cfg.quic_max_datagram_size,
+            ),
+            f"{cfg.server}:{cfg.video_port} (quic)",
+        )
+    transport_cls = TcpClient if cfg.protocol == "tcp" else UdpClient
+    return (
+        transport_cls(cfg.server, cfg.video_port, cfg.control_port),
+        f"{cfg.server}:{cfg.video_port} ({cfg.protocol})",
     )
 
 
@@ -277,21 +376,7 @@ def run(
         use_native=cfg.capture_method == "native_dxgi",
         native_output_index=cfg.capture_output_index,
     )
-    if cfg.protocol == "quic":
-        from .transport_quic import QuicClient
-
-        transport = QuicClient(
-            cfg.server,
-            cfg.video_port,
-            cfg.control_port,
-            server_name=cfg.quic_server_name or cfg.server,
-            ca_file=cfg.quic_ca_file,
-            insecure=cfg.quic_insecure,
-            max_datagram_size=cfg.quic_max_datagram_size,
-        )
-    else:
-        transport_cls = TcpClient if cfg.protocol == "tcp" else UdpClient
-        transport = transport_cls(cfg.server, cfg.video_port, cfg.control_port)
+    transport, transport_desc = _create_transport(cfg, log)
     aim_point = cfg.aim_point if cfg.aim_point in ("auto", "head") else "auto"
     if cfg.aim_point not in ("auto", "head"):
         log(f"[config] executor.aim_point={cfg.aim_point!r} unknown; using 'auto'")
@@ -324,8 +409,8 @@ def run(
     transport.start()
     hotkey_desc = "always-on" if hotkey_vk is None else f"hold {cfg.hotkey} (vk=0x{hotkey_vk:02X})"
     log(
-        f"windows client → {cfg.server}:{cfg.video_port} "
-        f"({cfg.protocol}, {'execute' if cfg.execute else 'dry-run'}, {hotkey_desc})"
+        f"windows client → {transport_desc} "
+        f"({'execute' if cfg.execute else 'dry-run'}, {hotkey_desc})"
     )
 
     # Thread B: consumes control packets and owns the executor.

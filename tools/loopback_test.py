@@ -22,7 +22,7 @@ def main() -> int:
     args = parse_args()
     root = Path(args.root).resolve()
     server_dir = root / "yolo-server"
-    client_dir = root / "mac-app"
+    client_dir = root / "win-app"
     log_path = Path("/tmp/yolo_loopback_server.log")
 
     with log_path.open("wb") as log:

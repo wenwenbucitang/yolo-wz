@@ -28,7 +28,23 @@ encode:
   bitrate: 8000000
   gop: 30
 
-network:
+# ── Local in-process inference (本地直跑；首选) ────────────────────────────
+# enabled: true 时，客户端在本进程内直接构建 yolo-server 的
+# detector → tracker → Kalman → PID 流水线（win-app/app/local_pipeline.py），
+# 帧不出本机：截屏 → 推理 → 光标，零网络往返 —— 先跟得上、跟得死。
+# 模型/跟踪/卡尔曼/PID 的全部调参沿用 server_config 指向的同一份
+# server.yaml（路径相对本文件目录解析），本地与远程共享一份调参真相。
+# 本地启动失败（缺 ultralytics/torch、缺权重、找不到 yolo-server 等）时
+# 自动回退到下面 network: 的远程模式并在日志说明原因。
+# CLI 覆盖：--mode local / --mode remote。
+# 注意：本地模式需要本机装好推理栈（pip install -r requirements-local.txt，
+# GPU 机器请先按 pytorch.org 装 CUDA 版 torch，CPU 推理跑不满 60FPS）。
+local:
+  enabled: true
+  server_config: server.yaml # 推理调参来源；相对本文件目录
+  server_dir: null           # yolo-server 目录；null = 自动找本仓库的 ../yolo-server
+
+network:                     # local.enabled: true 时仅作 fallback
   protocol: quic             # quic | tcp | udp. QUIC is the default; requires the `quic:` block below.
   server_ip: 117.50.213.46
   video_port: 6006           # override with the public mapped port from AutoDL

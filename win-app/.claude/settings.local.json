@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(//Users/wenzhou/Desktop/yolo/**)",
+      "Bash(ls -la win-app/app)"
+    ]
+  }
+}

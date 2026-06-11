@@ -27,9 +27,9 @@ Covers:
          prediction_valid.
        - nothing valid → halt.
 
-The mac and Windows executors are independent files but share the same
-contract; we exercise mac by default and explicitly sanity-check Windows
-for cross-platform parity of ExecutorLimits + _resolve_target_point.
+The Windows executor owns this contract end-to-end (the legacy mac client
+was removed); ExecutorLimits surface checks below guard against stale
+motion-shaping knobs sneaking back in.
 """
 from __future__ import annotations
 
@@ -44,17 +44,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main() -> int:
     server_proto = _import_module(ROOT / "yolo-server", "server.protocol", "server")
-    mac_proto = _import_module(ROOT / "mac-app-C++", "app.protocol", "app")
     win_proto = _import_module(ROOT / "win-app", "app.protocol", "app")
-    mac_exec = _import_module(ROOT / "mac-app-C++", "app.executor", "app")
     win_exec = _import_module(ROOT / "win-app", "app.executor", "app")
 
     _test_protocol_roundtrip(server_proto)
     _test_protocol_backcompat(server_proto)
-    # mac/win protocol files duplicate the server schema; sanity-check that
-    # the round-trip is symmetric across all three so a client built against
-    # one cannot silently drop a field the other emits.
-    _test_protocol_cross_decode(server_proto, mac_proto)
+    # The win protocol file duplicates the server schema; sanity-check that
+    # the round-trip is symmetric so a client built against one cannot
+    # silently drop a field the other emits. (Local in-process mode passes
+    # the server dataclasses through directly — same field contract.)
     _test_protocol_cross_decode(server_proto, win_proto)
 
     _test_pipeline_emits_no_prediction_on_fresh_keypoint()
@@ -63,14 +61,14 @@ def main() -> int:
     _test_pipeline_track_switch_resets_state()
     _test_pipeline_filter_reject_resets_state()
 
-    for mod in (mac_exec, win_exec):
+    for mod in (win_exec,):
         _test_executor_prefers_head(mod)
         _test_executor_uses_prediction_when_keypoint_missing(mod)
         _test_executor_halts_when_prediction_too_old(mod)
         _test_executor_halts_before_first_keypoint(mod)
         _test_executor_skips_when_nothing_valid(mod)
 
-    _test_limits_surface_parity(mac_exec, win_exec)
+    _test_limits_surface(win_exec)
 
     print("control pipeline smoke ok")
     return 0
@@ -572,14 +570,9 @@ def _aim_ctx(executor_mod, roi_x=0.0, roi_y=0.0, scale=1.0):
 
 
 def _resolve(executor_mod, control, *, now_s, last_keypoint_ts_s, max_predict_age_ms=40.0):
-    # win-app names it _resolve_target_point (screen px); mac-app-C++ names it
-    # _resolve_target_px (capture px — the native mover applies /scale). With
-    # the roi=0 / scale=1 AimContext used here the two spaces coincide, so the
-    # same assertions pin the shared contract for both.
-    resolve = getattr(executor_mod, "_resolve_target_point", None)
-    if resolve is None:
-        resolve = executor_mod._resolve_target_px
-    return resolve(
+    # win-app resolves in screen px via _resolve_target_point; with the
+    # roi=0 / scale=1 AimContext used here, capture px and screen px coincide.
+    return executor_mod._resolve_target_point(
         control, _aim_ctx(executor_mod), now_s, last_keypoint_ts_s, max_predict_age_ms
     )
 
@@ -689,17 +682,11 @@ def _test_executor_skips_when_nothing_valid(executor_mod) -> None:
     _assert(_approx(ts, 10.0), "skip must not change the anchor")
 
 
-# ---------- D. Cross-platform parity ----------
+# ---------- D. ExecutorLimits surface ----------
 
 
-def _test_limits_surface_parity(mac_exec, win_exec) -> None:
-    mac_limits = mac_exec.ExecutorLimits()
+def _test_limits_surface(win_exec) -> None:
     win_limits = win_exec.ExecutorLimits()
-    # max_predict_age_ms is intentionally EXCLUDED from the equality check:
-    # win coasts 120 ms (its server prediction is velocity-extrapolated and
-    # its planner clamps every step to the remaining error, so a long coast
-    # is safe and required for fast targets under motion blur), while
-    # mac-app-C++ keeps the legacy 40 ms. Both must still HAVE the field.
     for field in (
         "max_dx",
         "max_dy",
@@ -707,19 +694,9 @@ def _test_limits_surface_parity(mac_exec, win_exec) -> None:
         "deadzone_px",
         "max_predict_age_ms",
     ):
-        _assert(hasattr(mac_limits, field), f"mac ExecutorLimits missing {field}")
         _assert(hasattr(win_limits, field), f"win ExecutorLimits missing {field}")
-        if field != "max_predict_age_ms":
-            _assert(
-                getattr(mac_limits, field) == getattr(win_limits, field),
-                f"ExecutorLimits.{field} default mismatch between mac and win",
-            )
     # Old motion-shaping knobs must NOT come back without an audit.
     for stale in ("max_accel_px_per_s2", "follow_time_s"):
-        _assert(
-            not hasattr(mac_limits, stale),
-            f"mac ExecutorLimits still carries stale knob {stale!r}",
-        )
         _assert(
             not hasattr(win_limits, stale),
             f"win ExecutorLimits still carries stale knob {stale!r}",

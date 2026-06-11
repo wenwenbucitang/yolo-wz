@@ -52,7 +52,7 @@ def main() -> int:
     args = parse_args()
     port = args.port or _free_udp_port(args.host)
     server_dir = ROOT / "yolo-server"
-    client_dir = ROOT / "mac-app"
+    client_dir = ROOT / "win-app"
     log_path = Path("/tmp/yolo_quic_loopback_server.log")
 
     if not Path(args.cert).is_file() or not Path(args.key).is_file():

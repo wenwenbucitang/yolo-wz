@@ -1,7 +1,7 @@
 [project]
 name = "yolo-win-app"
 version = "0.1.0"
-description = "Windows UDP vision-control client."
+description = "Windows vision-control client (in-process pipeline by default, remote QUIC/TCP/UDP fallback)."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -10,8 +10,19 @@ dependencies = [
     "PyYAML>=6.0",
 ]
 
+[project.optional-dependencies]
+# Local in-process inference (config `local.enabled`): embeds yolo-server's
+# pipeline in the client process. In the uv workspace this resolves to the
+# sibling ../yolo-server; with plain pip use requirements-local.txt instead.
+local = [
+    "yolo-server",
+]
+
 [project.scripts]
 yolo-win-client = "app.main:main"
+
+[tool.uv.sources]
+yolo-server = { workspace = true }
 
 [build-system]
 requires = ["setuptools>=68"]

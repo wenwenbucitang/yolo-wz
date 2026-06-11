@@ -1,32 +1,54 @@
-# Architecture (Stage 2)
+# Architecture
 
-Distributed real-time vision-control loop, per `zb1.txt`. Three Python
-packages share an identical wire format and minimal shared utilities.
+Real-time vision-control loop, per `zb1.txt`. Two Python packages
+(`win-app`, `yolo-server`) share an identical wire format and minimal shared
+utilities, and support two deployment shapes off the same pipeline code.
+
+**Local mode (default — `local.enabled: true` in client_windows.yaml).**
+The client embeds yolo-server's pipeline in-process via
+`win-app/app/local_pipeline.py`; frames never leave the machine:
+
+```
+┌───────────────────────── win-app process ─────────────────────────────┐
+│ capture thread           local-infer thread           control-exec    │
+│  capture → JPEG ─▶ LatestSlot ─▶ InferencePipeline ─▶ LatestSlot ─▶   │
+│  (FramePacer)      (drop-stale)   Detector→ByteTrack    ControlLoop   │
+│                                   →Kalman→PID           → executor    │
+└────────────────────────────────────────────────────────────────────────┘
+```
+
+`LocalPipelineTransport` exposes the same surface as the socket transports
+(`start / send_video / get_control / last_control_ts_ns / close`), so the
+capture loop, ControlLoop, executor, and metrics code paths are identical in
+both modes. The pipeline itself is imported from `yolo-server` (never copied)
+and built by the same `server.main.build_pipeline` the remote server uses,
+off the same `configs/server.yaml`. If local startup fails (missing torch /
+ultralytics / weights / yolo-server checkout) the client logs the reason and
+falls back to remote mode automatically.
+
+**Remote mode (fallback, and the standalone server deployment):**
 
 ```
 ┌──────────────┐  UDP / TCP / QUIC video  ┌──────────────────┐
-│  Client      │ ───────────────────────▶│  yolo-server     │
-│  (mac/win)   │                         │   receive thread │
-│  capture     │                         │   ↓ LatestSlot   │
-│  encode JPEG │                         │   inference loop │
-│  send frame  │                         │     Detector     │
-│  recv ctl    │◀──── control packet ────│     ByteTracker  │
-│  watchdog    │                         │     Kalman       │
-│  apply / log │                         │     PID          │
-└──────────────┘                         │   send thread    │
+│  win-app     │ ───────────────────────▶│  yolo-server     │
+│  capture     │                         │   receive thread │
+│  encode JPEG │                         │   ↓ LatestSlot   │
+│  send frame  │                         │   inference loop │
+│  recv ctl    │◀──── control packet ────│     Detector     │
+│  watchdog    │                         │     ByteTracker  │
+│  apply / log │                         │     Kalman       │
+└──────────────┘                         │     PID          │
+                                         │   send thread    │
                                          └──────────────────┘
 ```
 
-Transport: `service.protocol` (server) and `network.protocol` (client) pick
-between `udp`, `tcp`, and `quic`. QUIC fragments each video frame into
-unreliable DATAGRAMs (≤ `quic.max_datagram_size`), eliminating TCP HOL
-blocking without giving up congestion control. Control packets are small
-enough to ride a single DATAGRAM in any of the three modes.
 
-## Wire format (common to all three packages)
+## Wire format (common to both packages)
 
 `VideoPacket` and `ControlPacket` are defined in `protocol.py` (byte-
-identical copy in `yolo-server/server/`, `win-app/app/`, `mac-app/app/`).
+identical copy in `yolo-server/server/` and `win-app/app/`). Local mode
+bypasses the wire encoding entirely — the same dataclasses are handed across
+the in-process LatestSlots — but keeps every field/timestamp contract.
 Every stage timestamp the doc §9 requires is carried in the packet:
 
 - VideoPacket: `frame_id`, `timestamp_capture_ns`, `timestamp_encode_ns`,
@@ -59,19 +81,28 @@ Every stage timestamp the doc §9 requires is carried in the packet:
   3. `metrics` thread: every `metrics_interval_s` log `dropped_stale`
      + per-stage P50/P95/P99.
 - `main.py` — argparse + YAML (`--config configs/server.yaml`); precedence
-  CLI > YAML > built-in default.
+  CLI > YAML > built-in default. Pipeline assembly lives in
+  `build_pipeline(args)` / `build_pipeline_from_config(path)` so win-app's
+  local mode constructs the exact same pipeline the standalone server runs —
+  add new pipeline wiring there, never inline in `main()`.
 
-## Client pipeline (`mac-app/app/`, `win-app/app/`)
+## Client pipeline (`win-app/app/`)
 
-- `capture.py` — `MacCapture` / `WindowsCapture`. Pillow `ImageGrab` and
-  `dxcam` are **lazy-imported** inside `capture()` so `import app.main`
-  works without those packages installed.
+- `capture.py` — `WindowsCapture`. Capture backends (native DXGI, bettercam/
+  dxcam, mss, Pillow `ImageGrab`) are **lazy-imported** inside `capture()` so
+  `import app.main` works without those packages installed.
+- `local_pipeline.py` — `LocalPipelineTransport` + `build_local_transport`:
+  transport-shaped wrapper that runs `server.main.build_pipeline`'s
+  InferencePipeline on a dedicated `local-infer` thread (depth-1 LatestSlot in,
+  drop-stale like the server's inference loop, LatestSlot out). Selected by
+  `local.enabled` / `--mode local`; any startup failure falls back to the
+  remote transports below.
 - `transport.py` — `UdpClient`: video sender socket + control receive
   thread that pushes into a `LatestSlot`; exposes `pop_control()` and
   `last_control_ts_ns` for watchdog.
-- `executor.py` — `DryRunExecutor` (logs the packet), `QuartzExecutor` /
-  `WindowsSendInputExecutor` (lazy `import Quartz` / lazy ctypes.windll
-  use). `ExecutorLimits` covers clamp, rate limit (px/s), deadzone.
+- `executor.py` — `DryRunExecutor` (logs the packet) and
+  `WindowsSendInputExecutor` (lazy ctypes.windll use). `ExecutorLimits`
+  covers clamp, rate limit (px/s), deadzone, and the follow planner.
 - `main.py` — argparse + YAML (`--config configs/client_*.yaml`). The
   main loop:
   - capture → stamp `timestamp_client_send_ns` → UDP send.
@@ -93,9 +124,10 @@ Every stage timestamp the doc §9 requires is carried in the packet:
   thread (its rate-limit/freshness state stays single-threaded); the capture
   thread only publishes the aim context (an atomic ref write; ROI is constant
   per session). The apply-once dedup, `_why_stop`, and watchdog logic live in
-  `ControlLoop.tick`. mac-app still uses the single-threaded loop above.
+  `ControlLoop.tick`. The same two-thread split applies unchanged in local
+  mode — only the transport object differs.
 
-## Common modules (byte-identical across the three packages)
+## Common modules (byte-identical across both packages)
 
 `common.py`:
 - `LatestSlot[T]` — queue depth 1 with overwrite-on-put semantics. Used

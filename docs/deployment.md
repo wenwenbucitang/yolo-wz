@@ -6,9 +6,10 @@ This project is currently wired for the Stage-1/Stage-2 path in `zb1.txt`: UDP t
 
 Default configs live in:
 
-- `configs/server.yaml`
-- `configs/client_windows.yaml`
-- `configs/client_mac.yaml`
+- `configs/server.yaml` — inference tuning (model/tracker/Kalman/PID). Read by
+  the standalone server AND by win-app's local in-process mode, so both run
+  the same numbers.
+- `configs/client_windows.yaml` — capture/executor/transport + `local:` block.
 
 Precedence is:
 
@@ -18,7 +19,32 @@ Precedence is:
 
 The old commands still work without `--config`.
 
-## Run Server
+## Local In-Process Mode (default on Windows)
+
+`configs/client_windows.yaml` ships with `local.enabled: true`: the client
+builds yolo-server's detector → tracker → Kalman → PID pipeline inside its own
+process (`win-app/app/local_pipeline.py`) and skips the network entirely —
+先跟得上、跟得死：本机闭环没有 WAN 往返。The remote path below stays fully
+wired as the automatic fallback: if local startup fails (missing
+torch/ultralytics, missing weights, no yolo-server checkout), the client logs
+`[local] in-process pipeline unavailable (...); falling back to remote ...`
+and connects out instead.
+
+```powershell
+# On the Windows box, from the repo checkout:
+cd win-app
+py -m pip install -r requirements-local.txt   # CUDA torch first on NVIDIA boxes
+py -m app.main --config ..\configs\client_windows.yaml
+```
+
+Force a mode from the CLI regardless of YAML: `--mode local` / `--mode remote`.
+Inference settings (model paths, ByteTrack, Kalman, PID, assist zone) come from
+`local.server_config` — by default the same `configs/server.yaml` documented
+below, so tuning carries over 1:1 between local and remote runs. The packaged
+exe (yolo-aim.spec) excludes the inference stack on purpose and therefore
+always runs remote.
+
+## Run Server (remote mode / standalone)
 
 ```bash
 cd yolo-server
@@ -37,27 +63,21 @@ When `model.engine_path` points to a valid `.engine` file, the server prefers Te
 
 ## Run Clients
 
-Windows:
+Windows (add `--mode remote` to skip the local-mode attempt explicitly):
 
 ```bash
 cd win-app
-python3 -m app.main --config ../configs/client_windows.yaml
+python3 -m app.main --config ../configs/client_windows.yaml --mode remote
 ```
 
-Mac:
-
-```bash
-cd mac-app
-python3 -m app.main --config ../configs/client_mac.yaml
-```
-
-Both configs default to dry-run. Add `--execute` only when you intentionally want OS-level mouse movement. Verification commands must not use `--execute`.
+The config defaults to dry-run. Add `--execute` only when you intentionally want OS-level mouse movement. Verification commands must not use `--execute`.
 
 ## Verification
 
 ```bash
-python3 -m compileall -q yolo-server/server win-app/app mac-app/app tools
+python3 -m compileall -q yolo-server/server win-app/app tools
 python3 tools/config_smoke_test.py
+python3 win-app/tests/test_local_pipeline.py
 python3 tools/bytetrack_smoke_test.py
 python3 tools/quic_protocol_test.py
 python3 tools/loopback_test.py --frames 6
@@ -101,7 +121,8 @@ Server expects the cert/key paths to exist; missing files fail loudly. `quic.idl
 ```bash
 # Loopback (accept self-signed cert):
 python3 -m app.main \
-  --config ../configs/client_mac.yaml \
+  --config ../configs/client_windows.yaml \
+  --mode remote \
   --protocol quic --server 127.0.0.1 --video-port 6006 \
   --quic-insecure
 
@@ -206,7 +227,8 @@ These fields are documented placeholders, not active implementations yet:
   ByteTrack-style two-stage IoU tracker, but it intentionally does not add a
   separate per-track Kalman model because downstream head tracking already
   owns Kalman smoothing.
-- Windows NVENC and Mac VideoToolbox encoding. Clients still encode JPEG with Pillow.
+- Windows NVENC encoding. The client still encodes JPEG with Pillow (remote
+  mode); local mode keeps the JPEG hop for now too — a raw-BGR fast path from
+  capture into the in-process detector is the obvious next latency win.
 - Server NVDEC and GPU-side postprocess/NMS.
-- Native Mac ScreenCaptureKit capture. The Mac MVP still uses Pillow ImageGrab when capture is actually run.
 - WebRTC transport. QUIC is now wired (see above); WebRTC remains out of scope.

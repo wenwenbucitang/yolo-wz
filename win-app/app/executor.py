@@ -54,7 +54,7 @@ class ExecutorLimits:
     max_dy: float = 256.0
     max_rate_px_per_s: float = 18000.0
     deadzone_px: float = 1.0
-    # 120 ms (≈7 frames) — deliberately LONGER than mac-app-C++'s 40 ms. The
+    # 120 ms (≈7 frames) — deliberately LONGER than the legacy 40 ms default. The
     # server now extrapolates its prediction along the target velocity during
     # dropouts and fast targets are precisely the ones that motion-blur their
     # own keypoints; halting after 2.4 frames guaranteed losing them. The

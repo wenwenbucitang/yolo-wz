@@ -123,7 +123,7 @@ server_total / infer / track / control 均有 P50/P95/P99
 验收命令：
 
 ```bash
-python3 -m compileall -q yolo-server/server win-app/app mac-app/app tools
+python3 -m compileall -q yolo-server/server win-app/app tools
 python3 tools/config_smoke_test.py
 python3 tools/bytetrack_smoke_test.py
 python3 tools/loopback_test.py --frames 6
@@ -214,11 +214,6 @@ yolo-server/server/
   controller.py        # PID
   pipeline.py          # detector -> tracker -> kalman -> pid
 
-mac-app/app/
-  capture.py           # Quartz/ScreenCaptureKit
-  transport.py         # TCP/UDP client
-  executor.py          # dry_run/quartz
-
 win-app/app/
   capture.py           # bettercam/dxcam/mss/PIL
   transport.py
@@ -242,4 +237,4 @@ win-app/app/
 ## 6. 本方案依据
 
 - 用户提供的 ChatGPT 分享设计：`https://chatgpt.com/share/6a104f90-743c-83aa-9ade-5d8a545631fa`
-- 当前仓库已有实现：`docs/architecture.md`、`docs/deployment.md`、`configs/*.yaml`、`yolo-server/server/*`、`mac-app/app/*`、`win-app/app/*`
+- 当前仓库已有实现：`docs/architecture.md`、`docs/deployment.md`、`configs/*.yaml`、`yolo-server/server/*`、`win-app/app/*`

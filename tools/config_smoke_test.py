@@ -81,25 +81,35 @@ def main() -> int:
     _assert(win_cfg.execute is False, "windows default config must stay dry-run")
     _assert(win_cfg.hotkey == "right_mouse", "windows default hotkey should be right_mouse")
 
-    mac = _import_with_path(ROOT / "mac-app-C++", "app.main", "app")
-    _assert("PIL" not in sys.modules, "mac app.main import should not import PIL")
-    mac_args = mac.build_effective_args(
-        mac.parse_args(
+    # ── Local in-process mode wiring (configs/client_windows.yaml `local:`) ──
+    _assert(win_cfg.local_enabled is True, "client YAML must default to local mode")
+    _assert(
+        win_cfg.local_server_config is not None
+        and Path(win_cfg.local_server_config).is_absolute()
+        and Path(win_cfg.local_server_config).name == "server.yaml",
+        f"local.server_config must resolve to an absolute server.yaml path, "
+        f"got {win_cfg.local_server_config!r}",
+    )
+    _assert(
+        Path(win_cfg.local_server_config) == (ROOT / "configs/server.yaml").resolve(),
+        "local.server_config should resolve relative to the client YAML dir",
+    )
+    win_remote = win.build_run_config(
+        win.parse_args(
             [
                 "--config",
-                str(ROOT / "configs/client_mac_C++.yaml"),
-                "--fps",
-                "88",
-                "--control-port",
-                "26011",
+                str(ROOT / "configs/client_windows.yaml"),
+                "--mode",
+                "remote",
             ]
         )
     )
-    _assert(mac_args.fps == 88, "mac CLI fps should override YAML")
-    _assert(mac_args.protocol == "quic", "mac YAML default protocol must be QUIC")
-    _assert(mac_args.video_port == 6006, "mac YAML/default video_port should load")
-    _assert(mac_args.control_port == 26011, "mac CLI control-port should override YAML")
-    _assert(mac_args.execute is False, "mac default config must stay dry-run")
+    _assert(win_remote.local_enabled is False, "--mode remote must override local.enabled")
+    win_default = win.build_run_config(win.parse_args([]))
+    _assert(
+        win_default.local_enabled is False,
+        "without YAML, local mode must stay off (pure remote back-compat)",
+    )
 
     print("config smoke ok")
     return 0

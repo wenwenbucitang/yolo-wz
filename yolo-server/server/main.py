@@ -237,9 +237,16 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     )
 
 
-def main() -> None:
-    args = build_effective_args(parse_args())
+def build_pipeline(args: argparse.Namespace) -> InferencePipeline:
+    """Construct the full detector → tracker → Kalman → PID pipeline from an
+    effective-args namespace (see `build_effective_args`).
 
+    Factored out of `main()` so the exact same construction path — including
+    model/engine resolution, tracker/Kalman/PID tuning, and the keypoint
+    filter — can be embedded in-process by `win-app` local mode. Keep ALL
+    pipeline assembly here: anything added only to `main()` would silently
+    diverge between the remote server and the embedded client.
+    """
     detector = build_detector(
         args.model_path,
         args.target_class,
@@ -289,7 +296,7 @@ def main() -> None:
         )
     )
     metrics = MetricsRegistry(METRIC_SPECS)
-    pipeline = InferencePipeline(
+    return InferencePipeline(
         detector=detector,
         tracker=tracker,
         estimator=estimator,
@@ -317,6 +324,33 @@ def main() -> None:
             )
         ),
     )
+
+
+def effective_args_from_config(config_path: Optional[str] = None) -> argparse.Namespace:
+    """Resolve the effective server arguments from a YAML config alone (no real
+    CLI). Same precedence machinery as the server CLI — including
+    `_resolve_path` re-rooting model/engine/cert paths at the YAML's directory
+    — so an embedded caller and `python -m server.main --config …` can never
+    disagree about what a config means.
+    """
+    argv = ["--config", config_path] if config_path else []
+    return build_effective_args(parse_args(argv))
+
+
+def build_pipeline_from_config(config_path: Optional[str] = None) -> InferencePipeline:
+    """One-call embedding entry: YAML path → ready InferencePipeline.
+
+    Used by `win-app/app/local_pipeline.py` to run detection/tracking/
+    estimation in-process on the client machine (network transport stays
+    available as the remote fallback). `config_path=None` builds the
+    all-defaults pipeline (NullDetector — transport testing only).
+    """
+    return build_pipeline(effective_args_from_config(config_path))
+
+
+def main() -> None:
+    args = build_effective_args(parse_args())
+    pipeline = build_pipeline(args)
     service = Service(
         pipeline,
         ServiceConfig(

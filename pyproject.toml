@@ -9,21 +9,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-mac = [
-    "yolo-mac-app; platform_system == 'Darwin'",
-]
 win = [
     "yolo-win-app; platform_system == 'Windows'",
 ]
 
 [tool.uv.sources]
 yolo-server = { workspace = true }
-yolo-mac-app = { workspace = true }
 yolo-win-app = { workspace = true }
 
 [tool.uv.workspace]
 members = [
     "yolo-server",
-    "mac-app",
     "win-app",
 ]

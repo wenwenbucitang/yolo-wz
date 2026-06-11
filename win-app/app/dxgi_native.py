@@ -1,8 +1,7 @@
 """ctypes bridge to the native DXGI Desktop Duplication capture backend.
 
-This module mirrors the project's existing native-integration convention
-(`mac-app-C++/app/executor.py`): a flat C ABI shared library loaded with
-`ctypes.CDLL`, NOT pybind11. It is import-safe on every platform — importing
+This module follows the project's native-integration convention: a flat C ABI
+shared library loaded with `ctypes.CDLL`, NOT pybind11. It is import-safe on every platform — importing
 this module never touches the DLL. The library is loaded lazily when
 `NativeDxgiCapture(...)` is constructed, and any failure (non-Windows host,
 missing DLL, unsupported output) raises `NativeCaptureError`, which the caller

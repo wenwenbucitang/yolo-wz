@@ -113,8 +113,8 @@ class WindowsCapture:
     @property
     def scale(self) -> float:
         """Pixels-per-point. Windows uses physical pixels end-to-end (after
-        SetProcessDPIAware), so this is always 1.0. Kept for API symmetry
-        with MacCapture so the executor can be platform-agnostic."""
+        SetProcessDPIAware), so this is always 1.0. Kept so the executor's
+        aim-context contract stays capture-backend-agnostic."""
         return 1.0
 
     def _init_dxcam(self) -> None:

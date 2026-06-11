@@ -1,6 +1,0 @@
-pillow>=10.0.0
-pyobjc-framework-Quartz>=10.0; platform_system == "Darwin"
-PyYAML>=6.0
-# Optional: QUIC transport. Required when network.protocol=quic.
-aioquic>=1.0.0
-cryptography>=42.0.0

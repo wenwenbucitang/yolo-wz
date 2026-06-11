@@ -59,7 +59,12 @@ a = Analysis(
     hookspath=[],
     runtime_hooks=[],
     excludes=[
-        # Server-side / dev-only deps that aren't needed by the client GUI.
+        # Inference-stack deps deliberately kept OUT of the frozen exe:
+        # bundling torch/ultralytics balloons the single file into the GB
+        # range. Consequence: the packaged exe always runs in REMOTE mode --
+        # local.enabled simply fails its in-process init and falls back with
+        # a clear log line. For local (in-process) inference run from source
+        # (`py -m app.gui` in the monorepo with requirements-local.txt).
         "ultralytics", "torch", "torchvision", "cv2",
         "matplotlib", "scipy", "pandas",
         "PyQt5", "PyQt6", "PySide2", "PySide6",

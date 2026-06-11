@@ -3,7 +3,7 @@
 NVIDIA-side server for the first low-latency vision-control MVP.
 
 Responsibilities:
-- Receive video frames from `mac-app` or `win-app` over **QUIC DATAGRAM** (default), or legacy TCP / UDP.
+- Receive video frames from `win-app` over **QUIC DATAGRAM** (default), or legacy TCP / UDP. The same `detector → tracker → estimator → PID` pipeline can also be embedded in-process by `win-app` (local mode, no network hop) via `server.main.build_pipeline_from_config`.
 - Decode JPEG metadata and payload.
 - Run a detector adapter.
 - Keep target identity stable with the in-repo ByteTrack-style tracker.
