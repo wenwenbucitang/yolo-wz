@@ -52,12 +52,27 @@ the in-process LatestSlots — but keeps every field/timestamp contract.
 Every stage timestamp the doc §9 requires is carried in the packet:
 
 - VideoPacket: `frame_id`, `timestamp_capture_ns`, `timestamp_encode_ns`,
-  `timestamp_client_send_ns`, ROI, codec, payload.
+  `timestamp_client_send_ns`, ROI, codec, payload. Codec is `jpeg` on every
+  wire transport; `raw` (tightly-packed RGB24) is the local-mode fast path —
+  capture skips the JPEG encode and the detector skips imdecode, removing
+  the largest avoidable per-frame latency on the in-process loop.
 - ControlPacket: `frame_id`, `timestamp_capture_ns` (echoed),
   `timestamp_server_recv_ns`, `timestamp_infer_end_ns`,
   `timestamp_track_end_ns`, `timestamp_control_end_ns`,
   `timestamp_server_send_ns`, `valid`, `target_id`, `dx`, `dy`,
-  `confidence`, `mode` (`track`/`lost`/`stop`), `latency_estimate_ms`.
+  `confidence`, `mode` (`track`/`lost`/`stop`), `latency_estimate_ms`,
+  the pose payload (`head_*`, `keypoint_valid`, `predicted_x/y/vx/vy`,
+  `prediction_valid`), plus:
+  - `pred_horizon_ms` — the predict-ahead horizon the server actually
+    applied (latency compensation + dropout coast). The client extrapolates
+    the RESIDUAL frame age beyond it along `predicted_v` (clock-safe:
+    capture is stamped client-side in both modes), then keeps coasting
+    between packets — control rate decouples from inference rate.
+  - `aim_weight` — assist-zone authority in [0,1]. The live client follows
+    `predicted_x/y` directly and never consumes `dx/dy`, so this field is
+    what makes the assist zone act on the real cursor (the executor scales
+    its planner step by it).
+  Both fields decode with safe defaults; old/new client-server mixes work.
 
 ## Server pipeline (`yolo-server/server/`)
 

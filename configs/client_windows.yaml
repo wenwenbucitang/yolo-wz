@@ -20,7 +20,11 @@ capture:
   timer_resolution_ms: 0
 
 encode:
-  codec: jpeg                # only jpeg is wired in this build
+  # auto（推荐）= 本地直跑时用 raw RGB24 直通推理（彻底跳过 JPEG 编码 + 解码：
+  # 关键路径少 ~5-12ms/帧，且关键点不再吃 JPEG 压缩噪声）；走网络时自动用
+  # JPEG。jpeg = 永远压缩（旧行为）；raw = 强制直通（仅本地管道有效，远程
+  # 会被拒绝回 JPEG —— 640² raw 一帧 ~1.2MB 过不了数据报）。
+  codec: auto
   jpeg_quality: 72
   # Placeholders below — not honored. Use Stage-4 NVENC integration later.
   low_latency: true
@@ -98,6 +102,22 @@ executor:
   # velocity_ff: gain, 0 disables. ff_tau_ms: velocity estimator smoothing.
   velocity_ff: 1.0
   ff_tau_ms: 40.0
+  # ── 动态延迟补偿（残余年龄外推；跟得紧的核心旋钮） ──────────────────
+  # 服务器预测点对应 capture+pred_horizon_ms（默认 30ms + 丢检外推），但包
+  # 真正被执行时帧的实际年龄是 now-capture_ts（采集时间戳本来就打在本机，
+  # 本地/远程都同钟无偏）。超出已建模时域的部分（推理排队/传输/调度抖动）
+  # 沿 predicted_v 继续外推 —— 目标越快，每毫秒未建模延迟代价越大
+  # （2000px/s 时 10ms = 20px 拖尾）。上限封顶；0 = 关闭；旧服务器无
+  # pred_horizon_ms 字段时自动退回旧行为。信任门随外推量同步放宽，但仍按
+  # 实测头速度收门：急停 1-2 帧内整个放宽量一起塌回 → 不冲过停点。
+  max_extra_lead_ms: 80.0
+  # ── 包间 coast（控制频率 ≥ 推理频率） ────────────────────────────────
+  # 控制包按推理节奏到达（60FPS 推理 ≈ 16.7ms 一包，掉帧时更久），而执行
+  # 线程每 ~8ms 醒一次。两包之间沿上一包的服务器 Kalman 速度外推瞄准点并
+  # 继续走微步：高速目标的追击在推理间隙不再停格，迟到的包也不会冻住追击。
+  # 静止时服务器速度死带把 predicted_v 钳为 0 → coast 原地保持，零额外抖动。
+  # 必须 < watchdog_ms（代码里也强制收口）；0 = 关闭。
+  coast_max_ms: 80.0
   watchdog_ms: 100.0
   max_control_age_ms: 120.0
   hotkey: right_mouse        # hold to engage aim. Names: right_mouse/rmb,

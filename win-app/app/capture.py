@@ -56,6 +56,7 @@ class WindowsCapture:
     __slots__ = (
         "roi",
         "jpeg_quality",
+        "codec",
         "frame_id",
         "last_grab_ms",
         "last_encode_ms",
@@ -85,9 +86,19 @@ class WindowsCapture:
         jpeg_quality: int = 72,
         use_native: bool = False,
         native_output_index: int = 0,
+        codec: str = "jpeg",
     ) -> None:
         self.roi = roi
         self.jpeg_quality = jpeg_quality
+        # "jpeg" (wire transports) or "raw" (local in-process pipeline).
+        # raw skips the JPEG encode entirely — payload is tightly-packed RGB24
+        # (h, w, 3) via Image.tobytes(), a single memcpy — and the detector
+        # skips imdecode on the other side. On the latency-dominated local
+        # loop that removes the single largest avoidable per-frame cost AND
+        # the JPEG artifact noise that fed the keypoint jitter budget. Raw is
+        # ~1.2 MB/frame at 640², so it is for the in-process hop only; the
+        # caller (app.main) picks it exactly when the transport is local.
+        self.codec = codec if codec in ("jpeg", "raw") else "jpeg"
         self.frame_id = 0
         self.last_grab_ms: float = 0.0
         self.last_encode_ms: float = 0.0
@@ -332,8 +343,17 @@ class WindowsCapture:
         t0: float,
         t_grab: float,
     ) -> VideoPacket:
-        buffer = BytesIO()
-        image.save(buffer, format="JPEG", quality=self.jpeg_quality, optimize=False)
+        if self.codec == "raw":
+            # Local in-process hop: hand the pipeline tightly-packed RGB24
+            # bytes (one memcpy). No JPEG encode here, no imdecode in the
+            # detector, no compression artifacts on the keypoints.
+            payload = image.tobytes()
+            codec = "raw"
+        else:
+            buffer = BytesIO()
+            image.save(buffer, format="JPEG", quality=self.jpeg_quality, optimize=False)
+            payload = buffer.getvalue()
+            codec = "jpeg"
         encode_ns = now_ns()
         t_encode = time.perf_counter()
 
@@ -351,8 +371,8 @@ class WindowsCapture:
             roi_y=roi.y,
             roi_w=roi.w,
             roi_h=roi.h,
-            codec="jpeg",
-            payload=buffer.getvalue(),
+            codec=codec,
+            payload=payload,
         )
 
     @staticmethod

@@ -337,9 +337,14 @@ class InferencePipeline:
         if last_update_ts is not None:
             extra_coast_s = packet.timestamp_capture_ns / 1e9 - last_update_ts
             extra_coast_s = min(0.5, max(0.0, extra_coast_s))
-        ahead = self.estimator.predict_ahead(
-            self.config.latency_compensation_ms / 1000.0 + extra_coast_s
-        )
+        horizon_s = self.config.latency_compensation_ms / 1000.0 + extra_coast_s
+        ahead = self.estimator.predict_ahead(horizon_s)
+        # Published so the client can extrapolate the RESIDUAL latency this
+        # horizon did not cover: its own (now − capture_ts) minus this value,
+        # along predicted_vx/vy. Capture clock and apply clock live on the
+        # client machine in both local and remote mode, so that subtraction is
+        # clock-skew-free there — this is the one number it cannot derive.
+        pred_horizon_ms = horizon_s * 1000.0
 
         kalman_has_state = self.estimator.has_state
         within_lost = self._consecutive_lost < self.config.lost_after_frames
@@ -354,6 +359,7 @@ class InferencePipeline:
             dt_s = 1.0 / 60.0
         self._last_capture_ns = packet.timestamp_capture_ns
 
+        aim_weight = 1.0
         if not within_lost or not kalman_has_state:
             # Either out of patience (no head for lost_after_frames) or
             # never locked on in the first place — stop output cleanly.
@@ -371,6 +377,14 @@ class InferencePipeline:
                 # aim center: full authority near center, tapering to 0 past
                 # the outer radius. Detection range (640) ≠ control range.
                 pid_step = self._apply_assist_zone(pid_step, ahead, aim_x, aim_y, dt_s)
+                # The live client follows predicted_x/y directly (it never
+                # consumes dx/dy), so scaling only the PID output above left
+                # the assist zone with NO effect on the real cursor. Publish
+                # the same smoothed weight so the executor applies the
+                # designed authority taper to its own step. Clamped to [0,1]:
+                # w>1 would let the client step PAST its remaining error and
+                # break the planner's no-overshoot invariant.
+                aim_weight = min(1.0, max(0.0, self._assist_weight))
             # The smoothed, latency-compensated aim point is published on
             # EVERY track frame, not just hold frames. The Windows client
             # aims the cursor at a point (not at dx/dy); giving it only the
@@ -444,6 +458,8 @@ class InferencePipeline:
             predicted_y=predicted_y,
             predicted_vx=predicted_vx,
             predicted_vy=predicted_vy,
+            pred_horizon_ms=pred_horizon_ms,
+            aim_weight=aim_weight,
         )
 
     def _select_target_with_lock(

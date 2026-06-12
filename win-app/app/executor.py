@@ -90,6 +90,28 @@ class ExecutorLimits:
     # can accelerate convergence but mathematically cannot overshoot.
     velocity_ff: float = 1.0
     ff_tau_ms: float = 40.0
+    # ── dynamic latency compensation (residual-age lead) ─────────────────
+    # The server's predicted point corresponds to capture_time + the horizon
+    # it publishes in `pred_horizon_ms` (30 ms default + dropout coast). By
+    # the time the executor applies the packet, the REAL age of that frame is
+    # (now − capture_ts) — same clock on this machine in both local and
+    # remote mode — and everything beyond the published horizon is delay the
+    # server could not model: inference queueing, transport, scheduling. The
+    # selector extrapolates the aim point along predicted_vx/vy by exactly
+    # that residual, capped here. The faster the target, the more px each
+    # unmodeled millisecond costs (20 px per 10 ms at 2000 px/s) — this is
+    # the 跟得紧 knob. 0 disables. Old servers publish no horizon → no-op.
+    max_extra_lead_ms: float = 80.0
+    # ── inter-packet coast (control rate ≥ inference rate) ───────────────
+    # Control packets arrive at the INFERENCE rate; the control-exec thread
+    # ticks every ~8 ms regardless. With coasting, ticks between packets keep
+    # stepping the cursor toward the last aim point extrapolated along its
+    # server velocity, so pursuit of a fast target is continuous micro-steps
+    # instead of inference-rate jumps (and a late packet does not freeze the
+    # chase mid-flight). At rest the server's velocity deadband zeroes
+    # predicted_v → coast holds position, adding zero jitter. Window capped
+    # here (must stay < watchdog_ms); 0 disables.
+    coast_max_ms: float = 80.0
 
 
 @dataclass(slots=True)
@@ -111,6 +133,9 @@ class DryRunExecutor:
     """Logs the control packet instead of touching the OS input layer."""
 
     def set_aim_context(self, ctx: AimContext) -> None:  # noqa: D401 — no-op
+        return
+
+    def coast(self) -> None:  # noqa: D401 — no-op (no cursor to walk)
         return
 
     def apply(self, control: ControlPacket) -> None:
@@ -183,7 +208,14 @@ class FollowPlanner:
         self._ff_vx = 0.0
         self._ff_vy = 0.0
 
-    def plan(self, error_x: float, error_y: float, now_s: float) -> tuple[int, int]:
+    def plan(
+        self, error_x: float, error_y: float, now_s: float, gain: float = 1.0
+    ) -> tuple[int, int]:
+        """`gain` (0..1) scales the final step length — the assist-zone
+        authority published by the server (ControlPacket.aim_weight). Applied
+        after every clamp, so gain ≤ 1 preserves all invariants (|step| ≤
+        |error|, rate budget, burst caps) while tapering authority toward the
+        frame edge exactly as the server's spatial profile dictates."""
         lim = self.limits
         dist = math.hypot(error_x, error_y)
 
@@ -277,6 +309,14 @@ class FollowPlanner:
         sx *= burst
         sy *= burst
 
+        # Assist-zone authority (server aim_weight). Last so it can only
+        # SHRINK an already-legal step; clamped because w>1 would step past
+        # the remaining error and reintroduce overshoot.
+        g = min(1.0, max(0.0, gain))
+        if g < 1.0:
+            sx *= g
+            sy *= g
+
         self._last_step_x = sx
         self._last_step_y = sy
 
@@ -354,7 +394,11 @@ class AimSelector:
         return math.hypot(self._head_vx, self._head_vy)
 
     def select(
-        self, control: ControlPacket, ctx: AimContext, now_s: float
+        self,
+        control: ControlPacket,
+        ctx: AimContext,
+        now_s: float,
+        extra_lead_s: float = 0.0,
     ) -> Optional[tuple[float, float]]:
         if control.keypoint_valid:
             if self._head_prev is not None:
@@ -387,6 +431,13 @@ class AimSelector:
         trust = self.limits.predict_trust_radius_px
         if self.limits.predict_lead_trust_s > 0.0:
             trust += self.head_speed_px_per_s * self.limits.predict_lead_trust_s
+        if extra_lead_s > 0.0:
+            # The residual-age extrapolation legitimately moves the aim a
+            # further v·extra ahead of the measured head; the gate must admit
+            # it or it would silently clamp the very lead it was asked for.
+            # Still keyed to the MEASURED head speed, so a hard stop collapses
+            # the whole allowance (base + lead) within ~2 frames as before.
+            trust += self.head_speed_px_per_s * extra_lead_s
 
         point, self._last_keypoint_ts_s = _select_aim_point(
             control,
@@ -396,6 +447,7 @@ class AimSelector:
             self.limits.max_predict_age_ms,
             aim_point=self.limits.aim_point,
             predict_trust_radius_px=trust,
+            extra_lead_s=extra_lead_s,
         )
         return point
 
@@ -448,6 +500,13 @@ class WindowsSendInputExecutor:
         self._planner = FollowPlanner(self.limits)
         self._selector = AimSelector(self.limits)
         self._aim_ctx: Optional[AimContext] = None
+        # Coast basis: (aim_x, aim_y, vx, vy, t_apply_s, gain) of the last
+        # applied packet, in SCREEN px / px-per-s. Inter-packet ticks
+        # extrapolate the aim from here — never incrementally, so repeated
+        # coast calls cannot compound drift.
+        self._coast_basis: Optional[
+            tuple[float, float, float, float, float, float]
+        ] = None
         self._user32 = ctypes.windll.user32
 
     def set_aim_context(self, ctx: AimContext) -> None:
@@ -461,22 +520,75 @@ class WindowsSendInputExecutor:
             return
 
         now = time.perf_counter()
-        resolved = self._selector.select(control, ctx, now)
+        extra_lead_s = self._residual_lead_s(control)
+        resolved = self._selector.select(control, ctx, now, extra_lead_s=extra_lead_s)
         if resolved is None:
+            self._coast_basis = None
             return
         target_x, target_y = resolved
+        gain = min(1.0, max(0.0, float(getattr(control, "aim_weight", 1.0))))
 
+        # Refresh the coast basis even if this frame's step rounds to zero —
+        # the server's Kalman velocity is the freshest motion truth we have.
+        # At rest the server velocity deadband zeroes it: coasting holds.
+        self._coast_basis = (
+            target_x,
+            target_y,
+            float(getattr(control, "predicted_vx", 0.0)) / ctx.scale,
+            float(getattr(control, "predicted_vy", 0.0)) / ctx.scale,
+            now,
+            gain,
+        )
+
+        self._step_toward(target_x, target_y, now, gain)
+
+    def coast(self) -> None:
+        """One inter-packet micro-step toward the last aim point extrapolated
+        along its server velocity. Called by the control-exec thread on ticks
+        where no packet arrived (~125 Hz), so a fast target is pursued
+        continuously between inference results instead of in inference-rate
+        jumps. Hard-bounded by `coast_max_ms` since the last applied packet;
+        a stop()/lost/watchdog clears the basis entirely."""
+        basis = self._coast_basis
+        ctx = self._aim_ctx
+        lim = self.limits
+        if basis is None or ctx is None or ctx.scale <= 0 or lim.coast_max_ms <= 0.0:
+            return
+        now = time.perf_counter()
+        dt = now - basis[4]
+        if dt <= 0.0 or dt * 1000.0 > lim.coast_max_ms:
+            return
+        self._step_toward(basis[0] + basis[2] * dt, basis[1] + basis[3] * dt, now, basis[5])
+
+    def _step_toward(self, target_x: float, target_y: float, now: float, gain: float) -> None:
         point = wintypes.POINT()
         if not self._user32.GetCursorPos(ctypes.byref(point)):
             return
-        dx, dy = self._planner.plan(target_x - point.x, target_y - point.y, now)
+        dx, dy = self._planner.plan(target_x - point.x, target_y - point.y, now, gain=gain)
         if dx == 0 and dy == 0:
             return
         self._user32.SetCursorPos(point.x + dx, point.y + dy)
 
+    def _residual_lead_s(self, control: ControlPacket) -> float:
+        """Seconds of UNMODELED frame age: (now − capture_ts) minus the
+        horizon the server already predicted ahead, clamped to
+        [0, max_extra_lead_ms]. Both timestamps live on this machine's clock
+        (capture is stamped client-side in every mode), so this is skew-free.
+        Old servers publish pred_horizon_ms=0 → returns 0 → legacy behaviour."""
+        cap = max(0.0, self.limits.max_extra_lead_ms) / 1000.0
+        horizon_ms = float(getattr(control, "pred_horizon_ms", 0.0))
+        if cap <= 0.0 or horizon_ms <= 0.0 or not control.timestamp_capture_ns:
+            return 0.0
+        age_s = (time.time_ns() - control.timestamp_capture_ns) / 1e9
+        extra = age_s - horizon_ms / 1000.0
+        if extra <= 0.0:
+            return 0.0
+        return min(cap, extra)
+
     def stop(self) -> None:
         self._planner.reset()
         self._selector.reset()
+        self._coast_basis = None
 
 
 def _resolve_target_point(
@@ -522,6 +634,7 @@ def _select_aim_point(
     *,
     aim_point: str = "auto",
     predict_trust_radius_px: float = 16.0,
+    extra_lead_s: float = 0.0,
 ) -> tuple[Optional[tuple[float, float]], Optional[float]]:
     """Aim-point selection with the "auto" smoothing upgrade.
 
@@ -539,10 +652,25 @@ def _select_aim_point(
     at 0 on fresh frames, which fails the trust check and falls back to the
     raw head: fully backward compatible.
     """
-    if aim_point != "auto" or not control.keypoint_valid:
+    if aim_point != "auto":
         return _resolve_target_point(
             control, ctx, now_s, last_keypoint_ts_s, max_predict_age_ms
         )
+    if not control.keypoint_valid:
+        point, anchor = _resolve_target_point(
+            control, ctx, now_s, last_keypoint_ts_s, max_predict_age_ms
+        )
+        if point is not None and extra_lead_s > 0.0:
+            # Hold frame followed beyond the server's horizon: keep walking
+            # the prediction along the server velocity for the residual age.
+            # Bounded by max_extra_lead_ms upstream and max_predict_age_ms
+            # here (point is None past it), on top of the server's own
+            # 260 px offset clamp — the coast can lead, never run away.
+            point = (
+                point[0] + control.predicted_vx * extra_lead_s / ctx.scale,
+                point[1] + control.predicted_vy * extra_lead_s / ctx.scale,
+            )
+        return point, anchor
 
     has_prediction = (
         control.prediction_valid
@@ -553,12 +681,13 @@ def _select_aim_point(
         # CAP the prediction's offset from the measured head rather than
         # binary accept/reject: the aim is head + offset clamped to the trust
         # allowance. Within the allowance this IS the prediction (smoothing +
-        # latency lead); beyond it the aim degrades gracefully toward the
-        # measured head instead of snapping between two trajectories. A
-        # diverged/garbage prediction can therefore displace the aim by at
-        # most the allowance, in any state.
-        ox = control.predicted_x - control.head_x
-        oy = control.predicted_y - control.head_y
+        # latency lead, including the residual-age extrapolation below);
+        # beyond it the aim degrades gracefully toward the measured head
+        # instead of snapping between two trajectories. A diverged/garbage
+        # prediction can therefore displace the aim by at most the
+        # allowance, in any state.
+        ox = control.predicted_x + control.predicted_vx * extra_lead_s - control.head_x
+        oy = control.predicted_y + control.predicted_vy * extra_lead_s - control.head_y
         allow = max(0.0, predict_trust_radius_px)
         omag = math.hypot(ox, oy)
         if omag > allow and omag > 0.0:

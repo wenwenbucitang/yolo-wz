@@ -109,6 +109,15 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     kp = cfg_resolve(raw.kp, config, "pid.kp_x", 0.2)
     kd = cfg_resolve(raw.kd, config, "pid.kd_x", 0.05)
     ki = cfg_resolve(raw.ki, config, "pid.ki_x", 0.0)
+    # Detector confidence floor: explicit model.det_conf wins; otherwise track
+    # the tracker's low band so ByteTrack stage-2 rescue candidates actually
+    # exist (Ultralytics' internal default of 0.25 starved the [low, 0.25)
+    # band). None/absent → derived.
+    track_low = float(
+        cfg_resolve(raw.track_low_thresh, config, "tracker.track_low_thresh", 0.1)
+    )
+    det_conf_raw = cfg_get(config, "model.det_conf", None)
+    det_conf = track_low if det_conf_raw is None else float(det_conf_raw)
     protocol = cfg_resolve(raw.protocol, config, "service.protocol", "quic")
     if protocol not in ("udp", "tcp", "quic"):
         print(f"[config] service.protocol={protocol!r} is not implemented; using QUIC")
@@ -212,6 +221,10 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
         kalman_innovation_reset_frames=int(
             cfg_get(config, "kalman.innovation_reset_frames", 2)
         ),
+        kalman_adaptive_q=bool(cfg_get(config, "kalman.adaptive_q", True)),
+        kalman_adapt_nis_floor=float(cfg_get(config, "kalman.adapt_nis_floor", 16.0)),
+        kalman_adapt_max_boost=float(cfg_get(config, "kalman.adapt_max_boost", 8.0)),
+        det_conf=det_conf,
         latency_comp_ms=float(
             cfg_resolve(raw.latency_comp_ms, config, "kalman.latency_compensation_ms", 30.0)
         ),
@@ -254,6 +267,7 @@ def build_pipeline(args: argparse.Namespace) -> InferencePipeline:
         head_indices=tuple(int(i) for i in args.head_keypoints),
         imgsz=args.imgsz,
         engine_path=args.engine_path,
+        det_conf=getattr(args, "det_conf", 0.25),
     )
     tracker = build_tracker(
         args.tracker_type,
@@ -278,6 +292,9 @@ def build_pipeline(args: argparse.Namespace) -> InferencePipeline:
             max_prediction_offset_px=args.kalman_max_prediction_offset,
             innovation_reset_px=args.kalman_innovation_reset_px,
             innovation_reset_frames=args.kalman_innovation_reset_frames,
+            adaptive_q=getattr(args, "kalman_adaptive_q", True),
+            adapt_nis_floor=getattr(args, "kalman_adapt_nis_floor", 16.0),
+            adapt_max_boost=getattr(args, "kalman_adapt_max_boost", 8.0),
         )
     )
     controller = PidController(

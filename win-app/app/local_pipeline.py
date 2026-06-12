@@ -162,6 +162,11 @@ class LocalPipelineTransport:
     transport. The pipeline object itself is touched ONLY by the infer thread.
     """
 
+    # Duck-typed marker the capture setup keys on: frames handed to this
+    # transport never cross a wire, so the client can skip JPEG and pass raw
+    # RGB24 (codec="raw") straight into the detector — see app.capture.
+    is_local = True
+
     def __init__(
         self,
         pipeline: Any,

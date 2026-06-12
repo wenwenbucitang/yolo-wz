@@ -34,6 +34,13 @@ model:
   precision: fp16                         # Engine is built half=true by default (see tools/export_trt.py)
   batch_size: 1
   target_class: 0                         # COCO 'person'
+  # det_conf: 检测置信度下限（传给 Ultralytics predict 的 conf）。缺省/null =
+  # 自动跟随 tracker.track_low_thresh —— 这是关键修复：Ultralytics 内部默认
+  # conf=0.25 会把 [0.1, 0.25) 的低分框在进 ByteTrack 之前就全部丢掉，
+  # stage-2 低分救援带（遮挡/运动模糊时保住锁的那一段）形同虚设。
+  # 由 tracker 的三道阈值（low/high/new_track）负责取舍，检测器不抢决策权。
+  # 显式设一个更高的值可换回更少候选框（多目标干扰特别重的部署再考虑）。
+  # det_conf: 0.1
 
 pose:
   head_keypoints: [0, 1, 2, 3, 4]         # COCO: nose, l_eye, r_eye, l_ear, r_ear
@@ -119,6 +126,17 @@ kalman:
   # （急停/瞬移/急转）会触发 —— 而这恰是需要立刻贴measurement重锁的场景。
   innovation_reset_px: 40.0
   innovation_reset_frames: 2
+  # 自适应过程噪声（NIS 门控）—— 机动段贴紧、静止段不变：
+  # CV 滤波一个 q 管两种工况：静止时低 q 是"光标停得住"的来源，但机动段
+  # （弧线压枪、变速 —— 创新量在 10~40px、够不着 innovation_reset_px 重置门
+  # 的那一段）同一个低 q 让增益太小，估计落后目标 10~30px 拖几十帧。
+  # 按归一化创新量 NIS=Σy²/S（收敛时 E[NIS]≈2）缩放 q：低于 adapt_nis_floor
+  # 完全不动（静止抖动特性逐位不变），高于则线性放大至 adapt_max_boost 倍，
+  # 两三帧内重新贴紧。与 innovation_reset_px 互补：reset 管大瞬移，这里管
+  # 中等持续机动。adaptive_q: false 回到旧行为。
+  adaptive_q: true
+  adapt_nis_floor: 16.0
+  adapt_max_boost: 8.0
 
 pid:
   target_point: head         # PID error = predicted_head - aim_center
@@ -164,3 +182,8 @@ assist:
   core_weight: 1.00          # gain at the aim center (full authority; keep at 1.0)
   enter_sharpness: 10.0      # ramp-up rate when a target enters the zone (进入慢)
   exit_sharpness: 24.0       # ramp-down rate when it leaves (退出快)
+  # 注意：实机客户端直接跟随 predicted_x/y（从不消费 PID dx/dy），所以这层
+  # 权重现在通过 ControlPacket.aim_weight 下发，由客户端 FollowPlanner 按
+  # 权重缩放步长 —— 这才是 assist 区真正作用到光标的链路（旧版只缩放 dx/dy
+  # 等于没生效）。旧客户端收到该字段会忽略，旧服务器缺字段时客户端按 1.0
+  # （全权限）处理，双向兼容。

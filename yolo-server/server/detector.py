@@ -159,6 +159,7 @@ class UltralyticsPoseDetector(Detector):
         min_keypoint_conf: float = 0.35,
         head_indices: tuple[int, ...] = COCO_HEAD_KEYPOINTS,
         imgsz: int = 640,
+        det_conf: float = 0.25,
     ) -> None:
         from ultralytics import YOLO  # type: ignore
         import cv2  # type: ignore
@@ -170,6 +171,13 @@ class UltralyticsPoseDetector(Detector):
         self.min_keypoint_conf = min_keypoint_conf
         self.head_indices = head_indices
         self.imgsz = int(imgsz)
+        # Detection confidence floor handed to Ultralytics. Load-bearing for
+        # ByteTrack: predict()'s default floor of 0.25 silently EMPTIED the
+        # stage-2 low-conf rescue band [track_low_thresh=0.1, 0.25) — exactly
+        # the partially-occluded / motion-blurred boxes the rescue pass exists
+        # to keep the lock on. build_detector wires this to track_low_thresh
+        # so the tracker (not the detector) owns every acceptance decision.
+        self.det_conf = max(0.01, min(1.0, float(det_conf)))
         self._cv2 = cv2
         self._np = np
 
@@ -178,13 +186,32 @@ class UltralyticsPoseDetector(Detector):
         without copy-pasting the entire detect body. PyTorch path stays in
         whatever precision Ultralytics' default device selection picks.
         """
-        return self.model.predict(image, verbose=False, imgsz=self.imgsz)
+        return self.model.predict(
+            image, verbose=False, imgsz=self.imgsz, conf=self.det_conf
+        )
+
+    def _decode_frame(self, packet: VideoPacket):
+        """Payload → BGR ndarray (Ultralytics treats ndarrays as OpenCV BGR).
+
+        codec=="raw": payload is tightly-packed RGB24 rows (h, w, 3) straight
+        from the local-mode capture — one cvtColor instead of a full JPEG
+        decode (and upstream, no JPEG encode at all). Anything else goes
+        through imdecode exactly as before. Returns None on a malformed frame.
+        """
+        np = self._np
+        if packet.codec == "raw":
+            expected = packet.width * packet.height * 3
+            if len(packet.payload) != expected or expected <= 0:
+                return None
+            arr = np.frombuffer(packet.payload, dtype=np.uint8).reshape(
+                (packet.height, packet.width, 3)
+            )
+            return self._cv2.cvtColor(arr, self._cv2.COLOR_RGB2BGR)
+        encoded = np.frombuffer(packet.payload, dtype=np.uint8)
+        return self._cv2.imdecode(encoded, self._cv2.IMREAD_COLOR)
 
     def detect(self, packet: VideoPacket) -> list[PoseDetection]:
-        encoded = self._np.frombuffer(packet.payload, dtype=self._np.uint8)
-        # OpenCV decodes to BGR; Ultralytics treats ndarray inputs as
-        # OpenCV-style BGR, while only PIL.Image inputs are RGB.
-        image = self._cv2.imdecode(encoded, self._cv2.IMREAD_COLOR)
+        image = self._decode_frame(packet)
         if image is None:
             return []
         results = self._predict(image)
@@ -266,6 +293,7 @@ class UltralyticsTrtDetector(UltralyticsPoseDetector):
         min_keypoint_conf: float = 0.35,
         head_indices: tuple[int, ...] = COCO_HEAD_KEYPOINTS,
         imgsz: int = 640,
+        det_conf: float = 0.25,
     ) -> None:
         super().__init__(
             model_path=engine_path,
@@ -273,6 +301,7 @@ class UltralyticsTrtDetector(UltralyticsPoseDetector):
             min_keypoint_conf=min_keypoint_conf,
             head_indices=head_indices,
             imgsz=imgsz,
+            det_conf=det_conf,
         )
         self.engine_path = engine_path
 
@@ -286,7 +315,7 @@ class UltralyticsTrtDetector(UltralyticsPoseDetector):
         # (Ultralytics swallows that today). Keep `imgsz` pinned to preserve
         # the static-shape TRT context and Tensor Core FP16 path.
         return self.model.predict(
-            image, verbose=False, imgsz=self.imgsz, half=True
+            image, verbose=False, imgsz=self.imgsz, half=True, conf=self.det_conf
         )
 
 
@@ -384,6 +413,7 @@ def build_detector(
     head_indices: tuple[int, ...] = COCO_HEAD_KEYPOINTS,
     imgsz: int = 640,
     engine_path: Optional[str] = None,
+    det_conf: float = 0.25,
 ) -> Detector:
     """Pick the strongest available detector for this server.
 
@@ -409,6 +439,7 @@ def build_detector(
                 min_keypoint_conf=min_keypoint_conf,
                 head_indices=head_indices,
                 imgsz=imgsz,
+                det_conf=det_conf,
             )
         except ImportError as exc:
             print(f"[detector] ultralytics not available ({exc}); cannot load PyTorch weights")
@@ -457,6 +488,7 @@ def build_detector(
                 min_keypoint_conf=min_keypoint_conf,
                 head_indices=head_indices,
                 imgsz=imgsz,
+                det_conf=det_conf,
             )
             print(f"[detector] using TensorRT engine: {engine_path} (FP16)")
             return _FallbackDetector(

@@ -39,6 +39,21 @@ class KalmanConfig:
     # measurement is precisely what those need.
     innovation_reset_px: float = 40.0
     innovation_reset_frames: int = 2
+    # ── adaptive process noise (NIS-gated; 机动段贴紧, 静止段不变) ───────
+    # The CV filter has one q for two regimes: at REST a low q is what keeps
+    # the velocity state (and thus predict_ahead) quiet, but in a MANEUVER
+    # (curved strafe, speed change below the innovation_reset_px gate) the
+    # same low q makes the gain small and the estimate trails the target by
+    # 10-30 px for many frames — too small to trip the reset, too large to
+    # call "跟得紧". Scale q by the normalized innovation (NIS = Σ y²/S,
+    # E[NIS]≈2 when converged): below adapt_nis_floor nothing changes (rest
+    # jitter profile preserved bit-for-bit), above it q grows linearly up to
+    # adapt_max_boost× so the filter re-converges within a couple of frames
+    # instead of dozens. Complements innovation_reset_px, which handles the
+    # big-dart (>gate) regime; this handles the sustained mid-band.
+    adaptive_q: bool = True
+    adapt_nis_floor: float = 16.0
+    adapt_max_boost: float = 8.0
 
 
 @dataclass(slots=True)
@@ -135,6 +150,32 @@ class KalmanEstimator2D:
         r = self.config.measurement_noise
         S00 = P_pred[0][0] + r
         S11 = P_pred[1][1] + r
+        y0 = x_meas - x_pred[0]
+        y1 = y_meas - x_pred[1]
+
+        # Adaptive process noise (NIS gate). Computed BEFORE the Kalman gain so
+        # the boosted covariance actually raises this frame's gain. NIS uses the
+        # base-Q innovation covariance — Q enters S additively, so re-deriving
+        # the boost from the boosted S would be self-damping for no benefit.
+        if self.config.adaptive_q:
+            nis = (y0 * y0) / S00 + (y1 * y1) / S11
+            floor = max(1e-6, self.config.adapt_nis_floor)
+            if nis > floor:
+                boost = min(max(1.0, self.config.adapt_max_boost), nis / floor)
+                extra = boost - 1.0
+                if extra > 0.0:
+                    # P_pred += (boost-1)·Q — equivalent to rebuilding with q·boost.
+                    P_pred[0][0] += extra * Q[0][0]
+                    P_pred[0][2] += extra * Q[0][2]
+                    P_pred[1][1] += extra * Q[1][1]
+                    P_pred[1][3] += extra * Q[1][3]
+                    P_pred[2][0] += extra * Q[2][0]
+                    P_pred[2][2] += extra * Q[2][2]
+                    P_pred[3][1] += extra * Q[3][1]
+                    P_pred[3][3] += extra * Q[3][3]
+                    S00 = P_pred[0][0] + r
+                    S11 = P_pred[1][1] + r
+
         # H P^T -> 2x4 first two rows of P_pred; K = P H^T S^-1
         K = [
             [P_pred[0][0] / S00, P_pred[0][1] / S11],
@@ -142,8 +183,6 @@ class KalmanEstimator2D:
             [P_pred[2][0] / S00, P_pred[2][1] / S11],
             [P_pred[3][0] / S00, P_pred[3][1] / S11],
         ]
-        y0 = x_meas - x_pred[0]
-        y1 = y_meas - x_pred[1]
 
         # Divergence recovery: a sustained huge innovation means the state is
         # simply wrong (within-track dart / step the loose KeypointFilter let

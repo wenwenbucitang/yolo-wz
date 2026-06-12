@@ -79,6 +79,13 @@ class RunConfig:
     local_server_dir: Optional[str] = None
     fps: float = 30.0
     jpeg_quality: int = 72
+    # Frame codec into the pipeline. "auto" (default) = raw RGB24 when the
+    # in-process local transport is active (no encode + no decode on the
+    # latency-critical path, no JPEG artifacts on the keypoints), JPEG when
+    # frames actually cross a wire. "jpeg"/"raw" force one or the other;
+    # forced raw over a remote transport is rejected back to JPEG (a 640²
+    # raw frame is ~1.2 MB — it would not survive the datagram path).
+    codec: str = "auto"
     roi: Optional[tuple[int, int, int, int]] = None
     # Capture backend selector. "dxgi" = bettercam -> mss -> PIL (current
     # default). "native_dxgi" = self-controlled IDXGIOutputDuplication
@@ -115,6 +122,11 @@ class RunConfig:
     deadzone_exit_px: float = 3.0
     velocity_ff: float = 1.0
     ff_tau_ms: float = 40.0
+    # Residual-age lead + inter-packet coast (see ExecutorLimits for the full
+    # rationale): extrapolate the aim by the frame age the server's published
+    # horizon did not cover, and keep micro-stepping between packets.
+    max_extra_lead_ms: float = 80.0
+    coast_max_ms: float = 80.0
     watchdog_ms: float = 100.0
     max_control_age_ms: float = 120.0
     metrics_interval_s: float = 2.0
@@ -200,9 +212,10 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
     if protocol not in ("udp", "tcp", "quic"):
         print(f"[config] network.protocol={protocol!r} is not implemented; using QUIC")
         protocol = "quic"
-    codec = cfg_get(config, "encode.codec", "jpeg")
-    if codec not in (None, "jpeg"):
-        print(f"[config] encode.codec={codec!r} is not implemented; using JPEG")
+    codec = cfg_get(config, "encode.codec", "auto")
+    if codec not in (None, "auto", "jpeg", "raw"):
+        print(f"[config] encode.codec={codec!r} is not implemented; using auto")
+        codec = "auto"
     executor_type = cfg_get(config, "executor.type", "dry_run")
     if executor_type not in (None, "dry_run", "sendinput"):
         print(f"[config] executor.type={executor_type!r} is not implemented; using dry-run")
@@ -233,6 +246,7 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
         protocol=protocol,
         fps=float(cfg_resolve(raw.fps, config, "capture.fps", 30.0)),
         jpeg_quality=int(cfg_resolve(raw.jpeg_quality, config, "encode.jpeg_quality", 72)),
+        codec=str(codec or "auto"),
         roi=roi,
         capture_method=capture_method,
         capture_output_index=int(
@@ -259,6 +273,8 @@ def build_run_config(raw: argparse.Namespace) -> RunConfig:
         deadzone_exit_px=float(cfg_get(config, "executor.deadzone_exit_px", 3.0)),
         velocity_ff=float(cfg_get(config, "executor.velocity_ff", 1.0)),
         ff_tau_ms=float(cfg_get(config, "executor.ff_tau_ms", 40.0)),
+        max_extra_lead_ms=float(cfg_get(config, "executor.max_extra_lead_ms", 80.0)),
+        coast_max_ms=float(cfg_get(config, "executor.coast_max_ms", 80.0)),
         watchdog_ms=float(cfg_resolve(raw.watchdog_ms, config, "executor.watchdog_ms", 100.0)),
         max_control_age_ms=float(
             cfg_resolve(raw.max_control_age_ms, config, "executor.max_control_age_ms", 120.0)
@@ -370,13 +386,29 @@ def run(
         stop_event = threading.Event()
 
     roi = Roi(*cfg.roi) if cfg.roi else None
+    # Transport FIRST: the effective codec depends on where frames go. Local
+    # in-process pipeline → raw RGB24 (skip JPEG encode AND decode on the
+    # critical path); any wire transport → JPEG. Forced raw over a remote
+    # transport cannot fit the datagram budget — reject back to JPEG loudly.
+    transport, transport_desc = _create_transport(cfg, log)
+    is_local = bool(getattr(transport, "is_local", False))
+    codec = cfg.codec if cfg.codec in ("auto", "jpeg", "raw") else "auto"
+    if codec == "auto":
+        effective_codec = "raw" if is_local else "jpeg"
+    elif codec == "raw" and not is_local:
+        log("[config] encode.codec=raw needs the local pipeline; using JPEG for the wire")
+        effective_codec = "jpeg"
+    else:
+        effective_codec = codec
+    if effective_codec == "raw":
+        log("[capture] raw RGB24 frames into the in-process pipeline (JPEG stage bypassed)")
     capture = WindowsCapture(
         roi=roi,
         jpeg_quality=cfg.jpeg_quality,
         use_native=cfg.capture_method == "native_dxgi",
         native_output_index=cfg.capture_output_index,
+        codec=effective_codec,
     )
-    transport, transport_desc = _create_transport(cfg, log)
     aim_point = cfg.aim_point if cfg.aim_point in ("auto", "head") else "auto"
     if cfg.aim_point not in ("auto", "head"):
         log(f"[config] executor.aim_point={cfg.aim_point!r} unknown; using 'auto'")
@@ -394,6 +426,10 @@ def run(
         deadzone_exit_px=cfg.deadzone_exit_px,
         velocity_ff=cfg.velocity_ff,
         ff_tau_ms=cfg.ff_tau_ms,
+        max_extra_lead_ms=cfg.max_extra_lead_ms,
+        # Coast must self-expire before the watchdog declares silence, or the
+        # two would fight over a dead stream (coast walking, watchdog stopping).
+        coast_max_ms=min(cfg.coast_max_ms, max(0.0, cfg.watchdog_ms - 10.0)),
     )
     executor = WindowsSendInputExecutor(limits) if cfg.execute else DryRunExecutor()
     metrics = MetricsRegistry(CLIENT_METRICS)
@@ -533,13 +569,27 @@ class ControlLoop:
                 if self.output_active:
                     self._log(f"[stop] {stop_reason}")
                     self.output_active = False
-        elif last_control_ts_ns:
-            silence_ms = (now_ns_value - last_control_ts_ns) / 1_000_000.0
-            if silence_ms > self._watchdog_ms:
+        else:
+            silence_ms = 0.0
+            if last_control_ts_ns:
+                silence_ms = (now_ns_value - last_control_ts_ns) / 1_000_000.0
+            if last_control_ts_ns and silence_ms > self._watchdog_ms:
                 self._executor.stop()
                 if self.output_active:
                     self._log(f"[stop] watchdog silence={silence_ms:.0f}ms")
                     self.output_active = False
+            elif hotkey_held and self.output_active:
+                # No packet this tick but the stream is alive: keep walking
+                # toward the last aim point extrapolated along its velocity.
+                # Control packets arrive at the INFERENCE rate; this thread
+                # ticks every ~8 ms — coasting decouples cursor pursuit from
+                # inference cadence so a fast target keeps being chased
+                # between (or during a late) inference result. The executor
+                # self-bounds the coast window (coast_max_ms < watchdog_ms)
+                # and a stopped/lost stream cleared the basis already.
+                coast = getattr(self._executor, "coast", None)
+                if coast is not None:
+                    coast()
 
 
 def _control_exec_loop(

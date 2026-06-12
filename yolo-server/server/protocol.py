@@ -60,6 +60,20 @@ class ControlPacket:
     predicted_y: float = 0.0
     predicted_vx: float = 0.0
     predicted_vy: float = 0.0
+    # Total predict-ahead horizon the server already applied to predicted_x/y,
+    # in ms (latency compensation + extrapolated coast since last measurement).
+    # The client uses it to extrapolate the residual, UNMODELED delay —
+    # (now - capture_ts) - pred_horizon_ms — along predicted_vx/vy, so the aim
+    # point corresponds to "now" instead of "capture + fixed 30 ms" no matter
+    # how long inference/transport/queueing actually took this frame. 0 (old
+    # servers) disables client-side extrapolation: fully backward compatible.
+    pred_horizon_ms: float = 0.0
+    # Assist-zone output authority in [0,1] (server-side smoothed). The live
+    # client follows predicted_x/y directly and never consumed PID dx/dy, so
+    # gating only the PID output left the assist zone with no effect on the
+    # real cursor; publishing the weight lets the executor scale its step.
+    # 1.0 (old servers / assist disabled) = legacy full-authority behaviour.
+    aim_weight: float = 1.0
 
 
 def _pack(header: dict[str, Any], payload: bytes = b"") -> bytes:
@@ -150,6 +164,8 @@ def encode_control(packet: ControlPacket) -> bytes:
             "predicted_y": packet.predicted_y,
             "predicted_vx": packet.predicted_vx,
             "predicted_vy": packet.predicted_vy,
+            "pred_horizon_ms": packet.pred_horizon_ms,
+            "aim_weight": packet.aim_weight,
         }
     )
 
@@ -184,4 +200,6 @@ def decode_control(data: bytes) -> ControlPacket:
         predicted_y=float(header.get("predicted_y", 0.0)),
         predicted_vx=float(header.get("predicted_vx", 0.0)),
         predicted_vy=float(header.get("predicted_vy", 0.0)),
+        pred_horizon_ms=float(header.get("pred_horizon_ms", 0.0)),
+        aim_weight=float(header.get("aim_weight", 1.0)),
     )
