@@ -549,16 +549,14 @@ class WindowsSendInputExecutor:
         continuously between inference results instead of in inference-rate
         jumps. Hard-bounded by `coast_max_ms` since the last applied packet;
         a stop()/lost/watchdog clears the basis entirely."""
-        basis = self._coast_basis
         ctx = self._aim_ctx
-        lim = self.limits
-        if basis is None or ctx is None or ctx.scale <= 0 or lim.coast_max_ms <= 0.0:
+        if ctx is None or ctx.scale <= 0:
             return
         now = time.perf_counter()
-        dt = now - basis[4]
-        if dt <= 0.0 or dt * 1000.0 > lim.coast_max_ms:
+        target = _coast_point(self._coast_basis, now, self.limits.coast_max_ms)
+        if target is None:
             return
-        self._step_toward(basis[0] + basis[2] * dt, basis[1] + basis[3] * dt, now, basis[5])
+        self._step_toward(target[0], target[1], now, target[2])
 
     def _step_toward(self, target_x: float, target_y: float, now: float, gain: float) -> None:
         point = wintypes.POINT()
@@ -589,6 +587,27 @@ class WindowsSendInputExecutor:
         self._planner.reset()
         self._selector.reset()
         self._coast_basis = None
+
+
+def _coast_point(
+    basis: Optional[tuple[float, float, float, float, float, float]],
+    now_s: float,
+    coast_max_ms: float,
+) -> Optional[tuple[float, float, float]]:
+    """Inter-packet coast target: extrapolate the last applied aim point
+    `(x, y, vx, vy, t_apply, gain)` along its server velocity to `now_s`.
+
+    Always extrapolates from the ORIGINAL basis (never incrementally), so
+    repeated calls cannot compound drift. Returns `(x, y, gain)`, or None
+    when there is no basis, coasting is disabled, or the basis is older than
+    `coast_max_ms` (a packet must refresh it — silence beyond the window is
+    the watchdog's business, not ours)."""
+    if basis is None or coast_max_ms <= 0.0:
+        return None
+    dt = now_s - basis[4]
+    if dt <= 0.0 or dt * 1000.0 > coast_max_ms:
+        return None
+    return (basis[0] + basis[2] * dt, basis[1] + basis[3] * dt, basis[5])
 
 
 def _resolve_target_point(
