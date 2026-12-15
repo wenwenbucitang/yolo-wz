@@ -1,189 +1,80 @@
-# yolo-server config (zb1.txt §6 server.yaml).
-# Defaults match `python3 -m server.main` with no CLI args.
-# CLI > YAML > built-in defaults. Unimplemented placeholders log a warning.
-
 service:
-  protocol: quic                 # quic | tcp | udp. QUIC is the default; requires the `quic:` block below.
-  host: 0.0.0.0
+  protocol: quic
+  host: 127.0.0.1
   video_port: 6006
-  control_port: 6006             # ignored in TCP/QUIC mode (same connection carries control)
+  control_port: 6006
   max_frame_age_ms: 200.0
   metrics_interval_s: 2.0
 
-# QUIC settings — honored only when service.protocol == "quic".
-# Generate dev certs once with `python3 tools/generate_quic_cert.py`.
 quic:
-  # Paths are resolved relative to *this* YAML file's directory (so `configs/`),
-  # not to the cwd of `python3 -m server.main`. That means the same config
-  # works whether you launch from repo root or from `yolo-server/`.
   cert_file: certs/server.pem
   key_file: certs/server.key
   alpn: yolo-quic/1
-  max_datagram_size: 1100        # outgoing chunk size; sits below QUIC's default 1280-byte MTU after headers
+  max_datagram_size: 1100
   idle_timeout_s: 30.0
 
 model:
-  task: pose                              # 'pose' = YOLO26-pose head targeting
-  name: yolo26s-pose
-  # Paths are resolved relative to *this* YAML file's directory (so `configs/`),
-  # not the cwd of `python3 -m server.main`. Use `../yolo-server/...` to point
-  # back into the server tree from configs/.
-  model_path: ../yolo-server/model/yolo26s-pose.pt       # PyTorch fallback (committed)
-  engine_path: ../yolo-server/model/yolo26s-pose.engine  # TensorRT FP16 engine — preferred when present, NOT committed
-  input_size: [640, 640]                  # Fixed shape, also used as engine imgsz
-  precision: fp16                         # Engine is built half=true by default (see tools/export_trt.py)
-  batch_size: 1
-  target_class: 0                         # COCO 'person'
-  # det_conf: 检测置信度下限（传给 Ultralytics predict 的 conf）。缺省/null =
-  # 自动跟随 tracker.track_low_thresh —— 这是关键修复：Ultralytics 内部默认
-  # conf=0.25 会把 [0.1, 0.25) 的低分框在进 ByteTrack 之前就全部丢掉，
-  # stage-2 低分救援带（遮挡/运动模糊时保住锁的那一段）形同虚设。
-  # 由 tracker 的三道阈值（low/high/new_track）负责取舍，检测器不抢决策权。
-  # 显式设一个更高的值可换回更少候选框（多目标干扰特别重的部署再考虑）。
-  # det_conf: 0.1
+  task: pose
+  device: auto
+  precision: auto
+  model_path: ../model/yolo26l-pose.pt
+  engine_path: ../model/yolo26l-pose.engine
+  input_size: [640, 640]
+  target_class: 0
 
 pose:
-  head_keypoints: [0, 1, 2, 3, 4]         # COCO: nose, l_eye, r_eye, l_ear, r_ear
-  preferred_keypoints: [0, 1, 2]          # nose + eyes (Stage-3 fallback ordering)
+  head_keypoints: [0, 1, 2, 3, 4]
   min_keypoint_conf: 0.35
   min_head_conf: 0.35
-  # 30 frames @60FPS = 500ms tolerance to brief occlusion / head-turn before
-  # the server flips to mode=lost. Was 10 (167ms) — too tight: any normal
-  # arm-wave or quick head-turn would briefly drop keypoints and trigger
-  # `[stop] valid=false` on the client, manifesting as cursor stutter.
-  # Safe to widen because the client-side `max_predict_age_ms=120ms` is the
-  # actual hard upper bound on coasting; the server's lost window controls
-  # only when it gives up labeling the target, not how far the cursor drifts.
   lost_after_frames: 30
-  # Instant-lock tuning: a small window for filter_reject_reset_after bounds
-  # how long the server keeps emitting a prediction after a run of bad keypoints
-  # — at 60 FPS, 3 frames ≈ 50ms. max_target_speed_px_per_s widens the
-  # KeypointFilter's adaptive jump gate so legitimate fast head motion is
-  # never misread as an outlier (the constant guard max_jump_px=600 still
-  # applies as a floor for short dt).
   filter_reject_reset_after: 3
   max_target_speed_px_per_s: 30000.0
-  # Target ACQUISITION bias toward screen center. Only affects picking a NEW
-  # lead; a locked target is held through dropouts by track_buffer and is not
-  # re-scored. The default tracker picks the longest-lived track anywhere in
-  # frame — with the 640 grab that lets a long-tracked EDGE person outrank a
-  # fresh CENTRAL one and steal the aim. 0.6 weights center distance 0.6 and
-  # box-confidence/longevity 0.4. 1.0 = pure center; 0.0 = legacy longest-lived.
   center_select_weight: 0.6
-  # Minimum number of COCO head keypoints that must clear min_keypoint_conf
-  # for a frame's head measurement to be accepted by KeypointFilter. The
-  # head_selector now reports confidence as the AVERAGE of valid head-point
-  # scores (sum_w / valid_count), so a single high-confidence nose can clear
-  # min_head_conf=0.35 on its own. 1 = accept lone nose / lone ear and let
-  # the filter's jump gate + ByteTrack continuity do the rest. Raise to 2+
-  # for multi-point confirmation in deployments where false-positive heads
-  # are more painful than dropped frames.
   min_visible_head_keypoints: 1
 
 tracker:
-  type: bytetrack            # 'bytetrack' = two-stage ByteTrack-style tracker; 'iou' keeps old fallback.
-  track_thresh: 0.5          # legacy alias used by IouTracker and as ByteTrack high threshold fallback.
+  type: bytetrack
+  track_thresh: 0.5
   track_high_thresh: 0.5
   track_low_thresh: 0.1
   new_track_thresh: 0.6
-  match_thresh: 0.3          # IoU floor for accepting a match.
+  match_thresh: 0.3
   track_buffer: 30
-  # ── 高速目标关联 (first priority: 跟得上 / 不丢失) ──────────────────
-  # motion_assoc: 关联前先把每条轨迹的 bbox 沿其逐帧速度投影到"目标现在
-  # 应该在的位置"再算 IoU，并对 IoU 失配的高置信度检测做中心距离救援。
-  # 纯 IoU 关联在 80px 宽目标 @60FPS 下 ~2600px/s 就会断链（30FPS 减半）→
-  # ID 切换 → Kalman/PID 重置 → 高速甩锁。开启后同一 track_id 可跟住
-  # 帧间完全离开旧框的目标。
   motion_assoc: true
-  # 每帧速度上限 px/frame（160 ≈ 9600px/s @60FPS）：单帧坏速度样本不能把
-  # 搜索框瞬移；投影本身仍覆盖整个丢检间隔（v×丢失帧数），保证高速目标在
-  # 模糊段后于真实位置被重新拾回。
   motion_proj_max_px: 160.0
-  rescue_dist_factor: 1.0    # 救援门：det 中心距投影轨迹中心 ≤ 1.0×对角线（约一个身位）
+  rescue_dist_factor: 1.0
 
 kalman:
-  model: cv                  # cv = constant-velocity (only model implemented)
-  target_point: head         # drive Kalman off the head keypoint (Stage-2)
-  process_noise: 1.0
+  target_point: head
+  process_noise: 100.0
   measurement_noise: 5.0
-  latency_compensation_ms: 30.0   # 0 disables predict-ahead
-  # predict_ahead shaping (anti-overshoot / anti-rest-wander):
-  # vel_deadband_px_per_s — below this speed the velocity is treated as 0 when
-  # extrapolating. A converged filter on a STILL target retains residual noise
-  # velocity; extrapolating it wanders the aim point at rest (光标静止漂移).
-  # 12 px/s is far below intentional motion, so real tracking is untouched.
+  latency_compensation_ms: 30.0
   vel_deadband_px_per_s: 12.0
-  # max_prediction_offset_px — clamp on |predicted - filtered| so a velocity
-  # spike (bad association) cannot fling the aim point past the target
-  # (过冲保护)。按"最长合法外推 coast"取值：客户端 coast 120ms × ~2000px/s
-  # ≈ 240px + 30ms 前导 → 260。跟得上优先：钳制绝不能把真实高速目标的
-  # 预测点拦在半路。
   max_prediction_offset_px: 260.0
-  # Divergence recovery (瞬移快速重锁): if the innovation stays above
-  # innovation_reset_px for innovation_reset_frames consecutive updates, the
-  # filter re-seeds at the measurement — a within-track dart/step re-locks in
-  # 2 frames instead of dragging the stale trajectory for seconds. 40 px = 16σ 测量噪声；锁定状态下匀速运动 innovation≈0，只有真实机动
-  # （急停/瞬移/急转）会触发 —— 而这恰是需要立刻贴measurement重锁的场景。
-  innovation_reset_px: 40.0
+  innovation_reset_px: 12.0
   innovation_reset_frames: 2
-  # 自适应过程噪声（NIS 门控）—— 机动段贴紧、静止段不变：
-  # CV 滤波一个 q 管两种工况：静止时低 q 是"光标停得住"的来源，但机动段
-  # （弧线压枪、变速 —— 创新量在 10~40px、够不着 innovation_reset_px 重置门
-  # 的那一段）同一个低 q 让增益太小，估计落后目标 10~30px 拖几十帧。
-  # 按归一化创新量 NIS=Σy²/S（收敛时 E[NIS]≈2）缩放 q：低于 adapt_nis_floor
-  # 完全不动（静止抖动特性逐位不变），高于则线性放大至 adapt_max_boost 倍，
-  # 两三帧内重新贴紧。与 innovation_reset_px 互补：reset 管大瞬移，这里管
-  # 中等持续机动。adaptive_q: false 回到旧行为。
   adaptive_q: true
   adapt_nis_floor: 16.0
   adapt_max_boost: 8.0
 
 pid:
-  target_point: head         # PID error = predicted_head - aim_center
+  target_point: head
   kp_x: 0.2
   kd_x: 0.05
   ki_x: 0.0
   kp_y: 0.2
   kd_y: 0.05
   ki_y: 0.0
-  max_step: 20.0             # symmetric clamp; sets output_limit_x/y = [-max, +max]
+  max_step: 20.0
   deadzone_px: 3.0
-  # soft_deadzone — subtract deadzone_px from |error| instead of hard-gating.
-  # Removes the output step at the ±deadzone boundary that made a converged
-  # target chatter in/out of the zone (静止极限环抖动). Costs ≈3 px of
-  # steady-state error at speed — negligible vs. loop-latency lag.
   soft_deadzone: true
-  # d_filter_tau_ms — 1st-order low-pass on the D term. The raw per-frame
-  # error difference differentiates measurement noise straight into dx/dy
-  # buzz; ~20 ms (α≈0.45 @60FPS) keeps damping for real motion, halves the
-  # frame-to-frame noise. 0 = legacy raw derivative.
   d_filter_tau_ms: 20.0
 
-# Assist zone — separates DETECTION range (the 640 grab) from CONTROL range.
-# The PID output is gated by the active head's distance from the aim center so
-# the cursor is not yanked toward a target merely visible at the frame edge:
-# full authority near center, tapering to 0 past the outer radius (detect-only
-# / soft release). This does NOT change which target is selected
-# (pose.center_select_weight) nor the track lock (tracker.track_buffer) — it is
-# purely an output gain with smoothstep spatial shaping + a frame-rate-
-# independent enter-slow / exit-fast temporal ramp.
-#
-# Radii are ROI pixels from the aim center; defaults follow the 640 layering
-# (outer 384² box → radius 192, inner 256² box → radius 128). core_weight is
-# kept at 1.0 on purpose: the loop is lag-dominated (tools/follow_loop_sim.py),
-# so we attenuate the EDGE, never the center. These radii define the feel —
-# tune them in-game. enabled=false restores pre-assist behaviour (drive at full
-# authority anywhere a target is locked).
 assist:
   enabled: true
-  outer_radius_px: 192.0     # beyond this → weight 0 (detect/track only, no drive)
-  inner_radius_px: 128.0     # within this → full-strength band begins
-  edge_weight: 0.40          # gain at the inner-radius boundary
-  core_weight: 1.00          # gain at the aim center (full authority; keep at 1.0)
-  enter_sharpness: 10.0      # ramp-up rate when a target enters the zone (进入慢)
-  exit_sharpness: 24.0       # ramp-down rate when it leaves (退出快)
-  # 注意：实机客户端直接跟随 predicted_x/y（从不消费 PID dx/dy），所以这层
-  # 权重现在通过 ControlPacket.aim_weight 下发，由客户端 FollowPlanner 按
-  # 权重缩放步长 —— 这才是 assist 区真正作用到光标的链路（旧版只缩放 dx/dy
-  # 等于没生效）。旧客户端收到该字段会忽略，旧服务器缺字段时客户端按 1.0
-  # （全权限）处理，双向兼容。
+  outer_radius_px: 192.0
+  inner_radius_px: 128.0
+  edge_weight: 0.40
+  core_weight: 1.00
+  enter_sharpness: 10.0
+  exit_sharpness: 24.0

@@ -1,0 +1,53 @@
+capture:
+  platform: auto
+  method: dxgi
+  output_index: 0
+  fps: 60.0
+  roi: null
+  timer_resolution_ms: 0
+
+encode:
+  codec: auto
+  jpeg_quality: 72
+
+local:
+  enabled: true
+  server_config: server.yaml
+
+network:
+  protocol: quic
+  server_ip: 127.0.0.1
+  video_port: 6006
+  control_port: 6006
+
+quic:
+  server_name: null
+  ca_file: null
+  insecure: false
+  max_datagram_size: 1100
+
+executor:
+  # Real output requires the session checkbox or an explicit --execute.
+  speed_x: 1.0
+  speed_y: 1.0
+  max_dx: 256.0
+  max_dy: 256.0
+  max_rate_px_per_s: 18000.0
+  deadzone_px: 1.0
+  deadzone_exit_px: 3.0
+  max_predict_age_ms: 120.0
+  aim_point: auto
+  predict_trust_radius_px: 4.0
+  predict_lead_trust_s: 0.04
+  snap_radius_px: 16.0
+  smooth_tau_ms: 28.0
+  velocity_ff: 1.0
+  ff_tau_ms: 40.0
+  max_extra_lead_ms: 80.0
+  coast_max_ms: 80.0
+  watchdog_ms: 100.0
+  max_control_age_ms: 120.0
+  hotkey: right_mouse
+
+metrics:
+  interval_s: 2.0

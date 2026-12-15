@@ -1,0 +1,47 @@
+{
+  "platform": "macOS-26.7.3-arm64-arm-64bit",
+  "python": "3.12.10",
+  "torch": "2.15.0",
+  "ultralytics": "8.4.231",
+  "threads": 1,
+  "model": "l",
+  "device": "mps",
+  "precision": "fp16",
+  "frames": 160,
+  "duration_s": 2.186,
+  "fps": 73.18,
+  "capture_fps": null,
+  "replay_to_decision_ms": {
+    "mean": 13.6602,
+    "p50": 13.3799,
+    "p95": 14.9094,
+    "p99": 22.0858
+  },
+  "bgra_packet_ms": {
+    "mean": 0.0037,
+    "p50": 0.0032,
+    "p95": 0.0059,
+    "p99": 0.0144
+  },
+  "detect_ms": {
+    "mean": 13.5287,
+    "p50": 13.2285,
+    "p95": 14.7117,
+    "p99": 21.8053
+  },
+  "cpu_pct": 69.03,
+  "gpu_system_pct": 75.6,
+  "gpu_samples": 5,
+  "rss_mib": [
+    839.3,
+    846.6,
+    846.6
+  ],
+  "accuracy": {
+    "tp": 12,
+    "gt": 14,
+    "pred": 14,
+    "correct_keypoints": 101,
+    "matched_labeled_keypoints": 107
+  }
+}

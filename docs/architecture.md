@@ -1,168 +1,75 @@
-# Architecture
+# 实时处理引擎
 
-Real-time vision-control loop, per `zb1.txt`. Two Python packages
-(`win-app`, `yolo-server`) share an identical wire format and minimal shared
-utilities, and support two deployment shapes off the same pipeline code.
+## 运行路径
 
-**Local mode (default — `local.enabled: true` in client_windows.yaml).**
-The client embeds yolo-server's pipeline in-process via
-`win-app/app/local_pipeline.py`; frames never leave the machine:
-
-```
-┌───────────────────────── win-app process ─────────────────────────────┐
-│ capture thread           local-infer thread           control-exec    │
-│  capture → JPEG ─▶ LatestSlot ─▶ InferencePipeline ─▶ LatestSlot ─▶   │
-│  (FramePacer)      (drop-stale)   Detector→ByteTrack    ControlLoop   │
-│                                   →Kalman→PID           → executor    │
-└────────────────────────────────────────────────────────────────────────┘
+```text
+launcher.py → app.gui.Window ── Session ── 运行参数、暂停、停止、失效时间
+                    │
+                    └── 采集线程 → app.main.run
+                         │
+                         ├─ 采集线程   ScreenCapture → VideoPacket
+                         │                               ↓ 只保留一帧
+                         ├─ 推理线程   解码 → YOLO Pose → ByteTrack → 关键点过滤
+                         │                        → Kalman → PID → ControlPacket
+                         │                                         ↓ 只保留一条结果
+                         └─ 决策线程   时效、启用键和边界检查 → 仅观察 / 系统指针
 ```
 
-`LocalPipelineTransport` exposes the same surface as the socket transports
-(`start / send_video / get_control / last_control_ts_ns / close`), so the
-capture loop, ControlLoop, executor, and metrics code paths are identical in
-both modes. The pipeline itself is imported from `yolo-server` (never copied)
-and built by the same `server.main.build_pipeline` the remote server uses,
-off the same `configs/server.yaml`. If local startup fails (missing torch /
-ultralytics / weights / yolo-server checkout) the client logs the reason and
-falls back to remote mode automatically.
+窗口主线程只处理 Tk 事件、参数快照和有界日志。启动、模型预热和资源回收均在后台进行。同一窗口在上次会话退出前禁止重复启动。命令行与界面都调用 [app/main.py](../app/main.py) 的 `run`。
 
-**Remote mode (fallback, and the standalone server deployment):**
+### 数据和资源所有权
 
-```
-┌──────────────┐  UDP / TCP / QUIC video  ┌──────────────────┐
-│  win-app     │ ───────────────────────▶│  yolo-server     │
-│  capture     │                         │   receive thread │
-│  encode JPEG │                         │   ↓ LatestSlot   │
-│  send frame  │                         │   inference loop │
-│  recv ctl    │◀──── control packet ────│     Detector     │
-│  watchdog    │                         │     ByteTracker  │
-│  apply / log │                         │     Kalman       │
-└──────────────┘                         │     PID          │
-                                         │   send thread    │
-                                         └──────────────────┘
-```
+- [采集](../app/capture.py) 只读取选定区域。MSS 返回的独立 BGRA 缓冲区由帧持有。Bettercam 的图像可能复用，因此在跨线程提交前复制。原生 DXGI 复用 staging 纹理并写入每帧独立的目标缓冲区。无新帧时跳过，不重复标记旧图。
+- [本地通道](../app/local_pipeline.py) 用两个容量为 1 的 [LatestSlot](../server/common.py) 交接对象引用。生产者覆盖尚未读取的数据，消费者通过条件变量等待。关闭时释放待取对象、拒绝后续写入并唤醒所有等待者。正在执行的推理独占其输入。
+- [检测器](../server/detector.py) 在通过时效检查后才通过 NumPy 视图读取缓冲区。BGR 可直接使用，BGRA 或 RGB 需要一次颜色转换。同尺寸输入复用推理线程的颜色转换缓冲区。模型内部仍有缩放、张量布局转换及设备传输。输出按完整检测框张量和关键点张量批量取回，避免逐元素同步。
+- [推理流水线](../server/pipeline.py) 使用同一套组装函数服务本机和远程。每个会话独立维护轨迹、有效关键点数、滤波与控制历史。PID 增量保留在协议中，桌面执行器依据位置和运动约束规划移动，不叠加 PID 增量。
+- [执行器](../app/executor.py) 独占移动历史、亚像素余量和限速状态。仅显式授权时加载系统输入适配器。控制线程等待结果，授权模式下最多每 8 ms 检查一次按键和看门狗，仅观察时等待上限为 250 ms。结果到达会提前唤醒。
+- [会话](../app/session.py) 以不可变的设置快照更新实时参数。暂停、恢复、修改检测阈值会使此前采集的图像失效。停止时先撤销输出，再回收采集、传输和推理线程。已进入的原生调用必须等它返回，无法保证驱动卡死时的退出时间。
 
+### 快速移动与转向
 
-## Wire format (common to both packages)
+本机执行器使用位置和速度，调节 PID 的 `max_step` 不会改变桌面指针的步长。
 
-`VideoPacket` and `ControlPacket` are defined in `protocol.py` (byte-
-identical copy in `yolo-server/server/` and `win-app/app/`). Local mode
-bypasses the wire encoding entirely — the same dataclasses are handed across
-the in-process LatestSlots — but keeps every field/timestamp contract.
-Every stage timestamp the doc §9 requires is carried in the packet:
+- 卡尔曼滤波器用采集时间计算帧间隔。开启 `adaptive_q` 时，它将上次滤波位置和时间常数为 80 ms 的移动平均位置比较。位移超过测量噪声时，滤波器提高对新测量的响应。预测偏差连续两帧超过 12 像素时，按最新位置重新初始化。如果两次测量相距很近，初始速度取零，避免把切镜当成持续高速移动。
+- `aim_point: auto` 只沿实测运动方向放宽预测范围。落在运动方向后方的预测与最新测量最多相差 4 像素。收到反向运动时，执行器清除原方向的速度历史，并限制两次结果之间的外推。
+- 大幅移动只在最后 16 像素内逐渐放慢。速度前馈只沿指针到目标的方向加速。静止时仍用 1 像素进入、3 像素退出的滞回死区。每步同时受区域权重、分轴比例、速率和位移上限约束。
 
-- VideoPacket: `frame_id`, `timestamp_capture_ns`, `timestamp_encode_ns`,
-  `timestamp_client_send_ns`, ROI, codec, payload. Codec is `jpeg` on every
-  wire transport; `raw` (tightly-packed RGB24) is the local-mode fast path —
-  capture skips the JPEG encode and the detector skips imdecode, removing
-  the largest avoidable per-frame latency on the in-process loop.
-- ControlPacket: `frame_id`, `timestamp_capture_ns` (echoed),
-  `timestamp_server_recv_ns`, `timestamp_infer_end_ns`,
-  `timestamp_track_end_ns`, `timestamp_control_end_ns`,
-  `timestamp_server_send_ns`, `valid`, `target_id`, `dx`, `dy`,
-  `confidence`, `mode` (`track`/`lost`/`stop`), `latency_estimate_ms`,
-  the pose payload (`head_*`, `keypoint_valid`, `predicted_x/y/vx/vy`,
-  `prediction_valid`), plus:
-  - `pred_horizon_ms` — the predict-ahead horizon the server actually
-    applied (latency compensation + dropout coast). The client extrapolates
-    the RESIDUAL frame age beyond it along `predicted_v` (clock-safe:
-    capture is stamped client-side in both modes), then keeps coasting
-    between packets — control rate decouples from inference rate.
-  - `aim_weight` — assist-zone authority in [0,1]. The live client follows
-    `predicted_x/y` directly and never consumes `dx/dy`, so this field is
-    what makes the assist zone act on the real cursor (the executor scales
-    its planner step by it).
-  Both fields decode with safe defaults; old/new client-server mixes work.
+[回归测试](../tests/test_pipeline.py) 使用模拟指针、32 ms 处理延迟和周期性往返运动检查跟随误差，同时验证静止时的微小检测波动不会触发移动。
 
-## Server pipeline (`yolo-server/server/`)
+### 时效与授权
 
-- `detector.py` — `Detector` interface, `NullDetector` (synthetic moving
-  target for transport tests), `UltralyticsDetector` (lazy import).
-- `tracker.py` — `ByteTracker`: ByteTrack-style two-stage IoU association
-  with high-confidence matching, low-confidence rescue matching, stable
-  `track_id`, and `track_buffer` survival. `IouTracker` remains available
-  behind `tracker.type: iou` for fallback and comparison.
-- `estimator.py` — `KalmanEstimator2D`: hand-rolled constant-velocity 4D
-  state, 2D measurement, FilterPy-shaped API. No numpy required.
-- `controller.py` — `PidController`: per-axis PID with deadzone, output
-  clamp, anti-windup on integral.
-- `pipeline.py` — `InferencePipeline.run(packet, recv_ns)` chains
-  detector → tracker → estimator → controller and records per-stage
-  metrics. Synchronous and unit-testable.
-- `service.py` — three threads:
-  1. `recv` thread: UDP `recvfrom` → `decode_video` → `LatestSlot.put`.
-  2. `inference` thread: `LatestSlot.get` → drop if older than
-     `max_frame_age_ms` → `pipeline.run` → UDP send control.
-  3. `metrics` thread: every `metrics_interval_s` log `dropped_stale`
-     + per-stage P50/P95/P99.
-- `main.py` — argparse + YAML (`--config configs/server.yaml`); precedence
-  CLI > YAML > built-in default. Pipeline assembly lives in
-  `build_pipeline(args)` / `build_pipeline_from_config(path)` so win-app's
-  local mode constructs the exact same pipeline the standalone server runs —
-  add new pipeline wiring there, never inline in `main()`.
+本机在推理前后按采集时间检查帧龄，采用客户端时效上限和模型服务上限的较小值，默认分别为 120 ms 和 200 ms。决策线程拒绝失序、无效、未来或过期结果。短暂丢失时预测有独立的测量时效上限，数据静默受 100 ms 看门狗约束。松键、失效、暂停和停止都会阻止继续移动。位置必须有限，当前位置、候选位置和下一步终点均限于 ROI。最终调用系统 API 前再次检查授权、按键、时间及会话状态。
 
-## Client pipeline (`win-app/app/`)
+[平台适配](../app/platform_io.py) 将 macOS CoreGraphics 坐标与屏幕逻辑点对齐，Windows 使用 DPI 感知的桌面坐标。未授权时执行器只保存最新决策。仅本机会话可以启用指针输出，配置文件不能持久授予权限。模型全部失效会终止会话，模拟目标只用于显式的回环测试。
 
-- `capture.py` — `WindowsCapture`. Capture backends (native DXGI, bettercam/
-  dxcam, mss, Pillow `ImageGrab`) are **lazy-imported** inside `capture()` so
-  `import app.main` works without those packages installed.
-- `local_pipeline.py` — `LocalPipelineTransport` + `build_local_transport`:
-  transport-shaped wrapper that runs `server.main.build_pipeline`'s
-  InferencePipeline on a dedicated `local-infer` thread (depth-1 LatestSlot in,
-  drop-stale like the server's inference loop, LatestSlot out). Selected by
-  `local.enabled` / `--mode local`; any startup failure falls back to the
-  remote transports below.
-- `transport.py` — `UdpClient`: video sender socket + control receive
-  thread that pushes into a `LatestSlot`; exposes `pop_control()` and
-  `last_control_ts_ns` for watchdog.
-- `executor.py` — `DryRunExecutor` (logs the packet) and
-  `WindowsSendInputExecutor` (lazy ctypes.windll use). `ExecutorLimits`
-  covers clamp, rate limit (px/s), deadzone, and the follow planner.
-- `main.py` — argparse + YAML (`--config configs/client_*.yaml`). The
-  main loop:
-  - capture → stamp `timestamp_client_send_ns` → UDP send.
-  - read latest control packet (`pop_control`):
-    - `frame_id <= last_applied_frame` → ignore (replay defense).
-    - else advance `last_applied_frame`; compute `_why_stop(control)`.
-      If reason is `None` → `executor.apply(control)` and mark
-      `output_active`. Otherwise call `executor.stop()` and log once
-      on transition.
-  - No control received: if silence > `watchdog_ms`, stop.
-  - Periodic client-side metrics line (capture→send, end-to-end, etc.).
-- **win-app decoupling** — `win-app/app/main.py` splits the single loop into
-  two threads to cut control→cursor latency on a lag-dominated link: a capture
-  thread (capture → send, paced by `app/pacing.py:FramePacer` on an absolute
-  schedule, so scheduling error doesn't accumulate into drift) and a
-  `control-exec` thread that blocks on `transport.get_control(timeout)` and
-  applies the latest packet the instant it arrives instead of waiting out the
-  rest of the capture period. The executor is owned solely by the control-exec
-  thread (its rate-limit/freshness state stays single-threaded); the capture
-  thread only publishes the aim context (an atomic ref write; ROI is constant
-  per session). The apply-once dedup, `_why_stop`, and watchdog logic live in
-  `ControlLoop.tick`. The same two-thread split applies unchanged in local
-  mode — only the transport object differs.
+## 后端取舍
 
-## Common modules (byte-identical across both packages)
+| 环节 | 实现和策略 |
+| --- | --- |
+| macOS | MSS，失败时尝试 Pillow。MPS 走 Metal，默认先 FP16，再 FP32，最后 CPU FP32 |
+| Windows | 可选原生 D3D11 Desktop Duplication 或 Bettercam，默认主屏可退到 MSS、Pillow。指定非零 DXGI 输出失败时停止，避免切换屏幕 |
+| NVIDIA | 自动模式在 CUDA 可用且同名引擎存在时优先 TensorRT，随后 PyTorch CUDA FP32，再退 CPU。显式 FP16 可在 CUDA 上尝试半精度。显式 FP32 跳过引擎 |
+| 其他设备 | CPU FP32。设备不可用或推理失败会记录降级原因。请以运行日志为准 |
+| 待评估 | DirectML、ONNX Runtime 和 Core ML 需要另行转换及验证算子、关键点、精度和延迟。当前未引入对应推理实现，也没有这些后端的性能结论 |
 
-`common.py`:
-- `LatestSlot[T]` — queue depth 1 with overwrite-on-put semantics. Used
-  in both server receive→infer hop and client control receive→apply hop
-  to honor doc §4 "队列深度为 1 / 最新帧优先 / 过期帧丢弃".
-- `LatencyStat` / `MetricsRegistry` — rolling window with P50/P95/P99
-  and a compact one-line formatter.
-- `load_yaml_config`, `cfg_get`, `cfg_resolve` — YAML loader + dotted
-  lookup + CLI/YAML/default merge.
+旧版同权重回放中检测占总时间约 99.6%。本次优先启用已验证的硬件后端。保留 Python 编排和框架内原生计算，C++ 限于 DXGI 采集。现有测试没有证明重写跟踪器或引入 Rust 能显著改善总耗时。
 
-## Latency metrics surface
+## 远程观察
 
-Server logs (every `metrics_interval_s` seconds, drop with 0):
-- `uplink` (client_send → server_recv)
-- `decode_to_recv`
-- `infer`, `track`, `control`
-- `server_total` (recv → server_send)
-- `end_to_end_server` (capture → server_send)
-- `dropped_stale` counter
+用户显式选择远程后才会编码 JPEG 并发送图像。QUIC、TCP、UDP 共用包定义。QUIC 会话隔离时序状态，对共享模型的调用串行化。UDP 将回复地址与输入帧一起传递。网络传输仅用于观察，不驱动本机鼠标。服务默认只监听回环地址。客户端往返时间使用本机时钟，服务处理时间使用服务端时钟。两者之差还包含本机采集、编解码、调度等开销，不能解释成纯网络延迟。
 
-Client logs (every `metrics.interval_s`):
-- `capture_to_send`
-- `rtt`, `control_age`, `end_to_end`
+## 目录迁移与清理
+
+| 旧路径或机制 | 当前处理 |
+| --- | --- |
+| `win-app/app`、`yolo-server/server` | 统一为根目录下的 `app` 和 `server` 两个包，移除运行时查找兄弟项目和重复安装步骤 |
+| 两份 common、protocol、quic_protocol | 只保留 `server` 中的共享实现。默认本机路径不经过套接字、序列化或 JPEG |
+| 多份 pyproject、requirements、子项目锁文件 | 根目录单一 `pyproject.toml` 与 `uv.lock`，移除失效的工作区引用。Bettercam、QUIC、开发与打包工具改为可选依赖 |
+| 重复 S 权重、旧 Windows 打包脚本与 spec | 权重统一在 `model/`，打包统一走 `tools/build_desktop.py`。不强制安装 TensorRT、ONNX 运行时或第二套 DXGI Python 库 |
+| `configs/client_windows.yaml` | 迁移至 `configs/client.yaml`，移除无效配置、固定外部地址、启动失败后自动联网及隐式模拟检测 |
+| 子项目测试及原生代码 | 迁移到 `tests/` 和 `native/`。清理未使用的 Windows 输入结构和旧规划文档 |
+| `python/`、`win-app/`、`yolo-server/` | 删除两份未引用的 Windows Python 安装包、已迁移子项目的残留设置和空目录。解释器和依赖由虚拟环境提供 |
+| 启动包装类、热键模块、姿态子包 | 窗口直接启动会话，平台输入集中到 `app/platform_io.py`，姿态筛选集中到 `server/pose.py` |
+| 分散的测试脚本 | 单元测试统一在 `tests/`，三种协议共用 `tools/loopback_test.py`，原生构建脚本和源码同放在 `native/` |
+
+原有两份个人笔记移至 `docs/`，不参与运行和打包。

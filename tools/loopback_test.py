@@ -1,137 +1,116 @@
-from __future__ import annotations
+"""Run a synthetic local client/server round trip without desktop access."""
 
 import argparse
+import socket
 import subprocess
 import sys
-import time
+import threading
+from contextlib import closing
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.transport import TcpClient, UdpClient
+from app.transport_quic import QuicClient
+from server.protocol import VideoPacket, now_ns
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Local UDP loopback test")
-    parser.add_argument("--root", default=str(Path(__file__).resolve().parents[1]))
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--video-port", type=int, default=25200)
-    parser.add_argument("--control-port", type=int, default=25201)
-    parser.add_argument("--frames", type=int, default=5)
-    parser.add_argument("--timeout-s", type=float, default=5.0)
-    return parser.parse_args()
+ROOT = Path(__file__).resolve().parents[1]
+CLIENTS = {"udp": UdpClient, "tcp": TcpClient, "quic": QuicClient}
+HOST = "127.0.0.1"
 
 
-def main() -> int:
-    args = parse_args()
-    root = Path(args.root).resolve()
-    server_dir = root / "yolo-server"
-    client_dir = root / "win-app"
-    log_path = Path("/tmp/yolo_loopback_server.log")
+def check(protocol, args):
+    quic = protocol == "quic"
+    if quic and not (args.cert.is_file() and args.key.is_file()):
+        raise FileNotFoundError("Run python tools/generate_quic_cert.py first")
+    kind = socket.SOCK_STREAM if protocol == "tcp" else socket.SOCK_DGRAM
+    with socket.socket(type=kind) as video, socket.socket(type=socket.SOCK_DGRAM) as control:
+        video.bind((HOST, args.video_port))
+        control.bind((HOST, args.control_port))
+        port, reply_port = video.getsockname()[1], control.getsockname()[1]
+    cmd = [
+        sys.executable,
+        "-u",
+        "-m",
+        "server.main",
+        "--synthetic",
+        "--protocol",
+        protocol,
+        "--host",
+        HOST,
+        "--video-port",
+        str(port),
+        "--control-port",
+        str(reply_port),
+        "--metrics-interval-s",
+        "0",
+    ]
+    if quic:
+        cmd.extend(["--quic-cert", str(args.cert.resolve()), "--quic-key", str(args.key.resolve())])
+    with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as server:
+        ready = threading.Event()
 
-    with log_path.open("wb") as log:
-        server = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "server.main",
-                # Pin the protocol explicitly: the global default is now QUIC,
-                # but this test's whole point is to exercise the UDP path.
-                "--protocol",
-                "udp",
-                "--metrics-interval-s",
-                "0",
-                "--host",
-                args.host,
-                "--video-port",
-                str(args.video_port),
-                "--control-port",
-                str(args.control_port),
-            ],
-            cwd=str(server_dir),
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
+        def read_log():
+            for line in server.stdout:
+                if b"server listening on " in line:
+                    ready.set()
+                if args.verbose or not ready.is_set():
+                    print(line.decode(errors="replace").rstrip())
 
-    try:
-        time.sleep(0.8)
-        sys.path.insert(0, str(client_dir))
-        from app.protocol import VideoPacket, now_ns
-        from app.transport import UdpClient
-
-        client = UdpClient(args.host, args.video_port, args.control_port)
-        client.start()
-        received = []
-        deadline = time.time() + args.timeout_s
-
-        for frame_id in range(args.frames):
-            ts = now_ns()
-            packet = VideoPacket(
-                frame_id=frame_id,
-                timestamp_capture_ns=ts,
-                timestamp_encode_ns=ts,
-                timestamp_client_send_ns=now_ns(),
-                width=640,
-                height=480,
-                roi_x=0,
-                roi_y=0,
-                roi_w=640,
-                roi_h=480,
-                codec="jpeg",
-                payload=b"synthetic",
-            )
-            client.send_video(packet)
-
-            while time.time() < deadline:
-                control = client.pop_control()
-                if control is not None:
-                    received.append(
-                        (
-                            control.frame_id,
-                            control.mode,
-                            control.valid,
-                            control.target_type,
-                            control.track_id,
-                            control.keypoint_valid,
-                            control.head_confidence,
-                            control.head_x,
-                            control.head_y,
-                        )
-                    )
-                    break
-                time.sleep(0.02)
-            else:
-                break
-
-        client.close()
-        print(received)
-        if len(received) != args.frames:
-            print(f"expected {args.frames} controls, got {len(received)}", file=sys.stderr)
-            return 1
-        if not all(mode == "track" and valid for _, mode, valid, *_ in received):
-            print("expected all controls to be valid track packets", file=sys.stderr)
-            return 1
-        if not all(t == "head" for _, _, _, t, *_ in received):
-            print("expected all controls to have target_type=head", file=sys.stderr)
-            return 1
-        for r in received:
-            _, _, _, ttype, track_id, keypoint_valid, head_conf, hx, hy = r
-            if not keypoint_valid:
-                print(f"keypoint_valid must be true (frame {r[0]})", file=sys.stderr)
-                return 1
-            if head_conf <= 0.0:
-                print(f"head_confidence must be > 0 (frame {r[0]}, got {head_conf})", file=sys.stderr)
-                return 1
-            if track_id <= 0:
-                print(f"track_id must be a positive int (frame {r[0]}, got {track_id})", file=sys.stderr)
-                return 1
-            if hx == 0.0 and hy == 0.0:
-                print(f"head_x/head_y must be nonzero (frame {r[0]})", file=sys.stderr)
-                return 1
-        return 0
-    finally:
-        server.terminate()
+        reader = threading.Thread(target=read_log, daemon=True)
+        reader.start()
         try:
-            server.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            server.kill()
+            if not ready.wait(args.timeout_s):
+                raise TimeoutError(f"{protocol} server failed to start")
+            options = {"ca_file": str(args.cert.resolve())} if quic else {}
+            with closing(CLIENTS[protocol](HOST, port, reply_port, **options)) as client:
+                client.start()
+                # A multi-datagram payload exercises QUIC fragmentation and reassembly.
+                body = b"\xff\xd8\xff" + b"A" * 3000 + b"\xff\xd9"
+                for fid in range(1, args.frames + 1):
+                    ts = now_ns()
+                    client.send_video(
+                        VideoPacket(fid, ts, ts, ts, 640, 480, 0, 0, 640, 480, "jpeg", body)
+                    )
+                    reply = client.get_control(args.timeout_s)
+                    if not (
+                        reply
+                        and reply.frame_id == fid
+                        and reply.valid
+                        and reply.mode == "track"
+                        and reply.target_type == "head"
+                        and reply.track_id > 0
+                        and reply.keypoint_valid
+                        and reply.head_confidence > 0
+                        and (reply.head_x or reply.head_y)
+                    ):
+                        raise AssertionError(f"{protocol} frame {fid}: {reply}")
+            print(f"{protocol} loopback ok · {args.frames} replies")
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+            reader.join(2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--protocol", choices=[*CLIENTS, "all"], default="udp")
+    parser.add_argument("--video-port", "--port", type=int, default=0)
+    parser.add_argument("--control-port", type=int, default=0)
+    parser.add_argument("--frames", type=int, default=5)
+    parser.add_argument("--timeout-s", type=float, default=10)
+    parser.add_argument("--cert", type=Path, default=ROOT / "configs/certs/server.pem")
+    parser.add_argument("--key", type=Path, default=ROOT / "configs/certs/server.key")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args()
+    if args.frames < 1 or args.timeout_s <= 0:
+        parser.error("frames and timeout must be positive")
+    for protocol in CLIENTS if args.protocol == "all" else [args.protocol]:
+        check(protocol, args)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

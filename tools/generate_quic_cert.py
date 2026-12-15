@@ -13,21 +13,27 @@ This is **not** a production cert. For internet-facing deployments, mint a
 proper cert from your CA (Let's Encrypt over TCP/443, or a private internal CA)
 and point `quic.cert_file` / `quic.key_file` / `quic.ca_file` at it.
 """
+
 from __future__ import annotations
 
 import argparse
 import datetime
 import ipaddress
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Generate a self-signed cert for QUIC dev")
-    parser.add_argument("--out-dir", default="configs/certs", help="directory to write server.pem / server.key into")
+    parser.add_argument(
+        "--out-dir", default="configs/certs", help="directory to write server.pem / server.key into"
+    )
     parser.add_argument("--cn", default="yolo-quic-dev", help="cert common name")
     parser.add_argument(
-        "--san", action="append", default=[], metavar="HOST",
+        "--san",
+        action="append",
+        default=[],
+        metavar="HOST",
         help="extra subject-alt-name entry (DNS or IP); may repeat",
     )
     parser.add_argument("--days", type=int, default=365, help="validity period")
@@ -77,10 +83,8 @@ def main() -> int:
         .issuer_name(issuer)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.datetime.now(datetime.timezone.utc))
-        .not_valid_after(
-            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=args.days)
-        )
+        .not_valid_before(datetime.datetime.now(datetime.UTC))
+        .not_valid_after(datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=args.days))
         .add_extension(x509.SubjectAlternativeName(_general_names(san_list)), critical=False)
         .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
         .sign(private_key=key, algorithm=hashes.SHA256())

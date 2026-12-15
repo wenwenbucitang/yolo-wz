@@ -1,5 +1,4 @@
-/.venv/
-/**/.venv/
+.venv/
 
 # Generated Python caches
 __pycache__/
@@ -8,12 +7,9 @@ __pycache__/
 
 # macOS / IDE / build outputs
 .DS_Store
-**/.DS_Store
-/build/
-/dist/
-**/build/
-**/dist/
-**/cmake-build-*/
+build/
+dist/
+cmake-build-*/
 
 # Native build outputs (CMake): staged capture DLL + compiled libs
 *.dll
@@ -24,3 +20,8 @@ __pycache__/
 configs/certs/*.pem
 configs/certs/*.key
 /.codegraph/
+/model/*.engine
+/model/*.onnx
+/.ruff_cache/
+/.pytest_cache/
+/runs/

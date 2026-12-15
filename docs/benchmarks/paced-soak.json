@@ -1,0 +1,24 @@
+{
+  "source": "paced_replay",
+  "model": "l",
+  "fps_limit": 60.0,
+  "seconds": 180.015,
+  "frames": 10798,
+  "decisions": 10798,
+  "input_fps": 59.98,
+  "decision_fps": 59.98,
+  "input_to_decision_ms": {
+    "mean": 14.3904,
+    "p50": 14.038,
+    "p95": 18.4607,
+    "p99": 22.9606
+  },
+  "cpu_pct": 59.37,
+  "gpu_system_pct": 77.67,
+  "gpu_samples": 338,
+  "rss_mib": [
+    848.1,
+    859.2,
+    859.2
+  ]
+}

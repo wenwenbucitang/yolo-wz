@@ -1,0 +1,15 @@
+{
+  "source": "paced_replay",
+  "fps_limit": 60.0,
+  "seconds": 15.004,
+  "frames": 900,
+  "decisions": 900,
+  "input_fps": 59.98,
+  "decision_fps": 59.98,
+  "input_to_decision_ms": {
+    "mean": 14.0645,
+    "p50": 14.1165,
+    "p95": 14.808,
+    "p99": 15.0312
+  }
+}

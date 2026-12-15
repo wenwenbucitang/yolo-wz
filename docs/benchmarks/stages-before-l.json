@@ -1,0 +1,68 @@
+{
+  "platform": "macOS-26.7.3-arm64-arm-64bit",
+  "python": "3.12.10",
+  "torch": "2.15.0",
+  "ultralytics": "8.4.231",
+  "threads": 1,
+  "model": "l",
+  "device": "cpu",
+  "precision": "default",
+  "frames": 160,
+  "duration_s": 27.523,
+  "fps": 5.81,
+  "capture_fps": null,
+  "replay_to_decision_ms": {
+    "mean": 172.0044,
+    "p50": 168.1179,
+    "p95": 192.0942,
+    "p99": 198.8752
+  },
+  "bgra_packet_ms": {
+    "mean": 0.4677,
+    "p50": 0.3955,
+    "p95": 0.5792,
+    "p99": 0.6439
+  },
+  "detect_ms": {
+    "mean": 171.3228,
+    "p50": 167.5108,
+    "p95": 191.4177,
+    "p99": 198.1125
+  },
+  "cpu_pct": 266.19,
+  "gpu_system_pct": 18.65,
+  "gpu_samples": 52,
+  "rss_mib": [
+    914.2,
+    934.3,
+    932.9
+  ],
+  "accuracy": {
+    "tp": 12,
+    "gt": 14,
+    "pred": 14,
+    "correct_keypoints": 101,
+    "matched_labeled_keypoints": 107
+  },
+  "stages_ms": {
+    "preprocess": {
+      "mean": 0.4588,
+      "p50": 0.4015,
+      "p95": 0.6815,
+      "p99": 0.8809
+    },
+    "inference": {
+      "mean": 169.9461,
+      "p50": 166.0642,
+      "p95": 189.9441,
+      "p99": 196.7083
+    },
+    "postprocess": {
+      "mean": 0.3378,
+      "p50": 0.3141,
+      "p95": 0.5101,
+      "p99": 0.6192
+    }
+  },
+  "input_precision": "fp32"
+}

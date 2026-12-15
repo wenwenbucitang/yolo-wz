@@ -12,8 +12,8 @@ minutes; the resulting .engine should NOT be checked into git.
 
 Usage (matches repo layout):
     python3 tools/export_trt.py
-    python3 tools/export_trt.py --pt yolo-server/model/yolo26s-pose.pt \\
-        --out yolo-server/model/yolo26s-pose.engine --imgsz 640 --workspace 4
+    python3 tools/export_trt.py --pt model/yolo26l-pose.pt \\
+        --out model/yolo26l-pose.engine --imgsz 640 --workspace 4
     python3 tools/export_trt.py --no-half   # FP32 build (slower, larger)
 """
 
@@ -31,13 +31,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--pt",
-        default="yolo-server/model/yolo26s-pose.pt",
-        help="Input PyTorch checkpoint (default: yolo-server/model/yolo26s-pose.pt).",
+        default="model/yolo26l-pose.pt",
+        help="Input PyTorch checkpoint (default: model/yolo26l-pose.pt).",
     )
     parser.add_argument(
         "--out",
-        default="yolo-server/model/yolo26s-pose.engine",
-        help="Destination .engine path (default: yolo-server/model/yolo26s-pose.engine).",
+        default="model/yolo26l-pose.engine",
+        help="Destination .engine path (default: model/yolo26l-pose.engine).",
     )
     parser.add_argument(
         "--imgsz",
@@ -99,9 +99,7 @@ def export(args: argparse.Namespace) -> Path:
         if sibling.is_file():
             produced_path = sibling
         else:
-            raise FileNotFoundError(
-                f"Ultralytics export did not produce a .engine at {produced!r}"
-            )
+            raise FileNotFoundError(f"Ultralytics export did not produce a .engine at {produced!r}")
 
     if produced_path != out_path:
         if out_path.exists():
