@@ -165,7 +165,18 @@ class ScreenCapture:
         r = self.roi
         grabbed = now_ns()
         # macOS may return backing pixels. Keep model coordinates in display points.
-        if (w, h) != (r.w, r.h) or self.codec == "jpeg":
+        if self.codec != "jpeg" and (w, h) != (r.w, r.h):
+            # Keep native channel order and let the usual decoder convert once.
+            # resize allocates an owned buffer. A byte view keeps it alive across threads.
+            import cv2
+            import numpy as np
+
+            channels = 4 if fmt == "bgra" else 3
+            src = np.frombuffer(pixels, dtype=np.uint8).reshape(h, w, channels)
+            method = cv2.INTER_AREA if w >= r.w and h >= r.h else cv2.INTER_LINEAR
+            resized = cv2.resize(src, (r.w, r.h), interpolation=method)
+            pixels = memoryview(resized).cast("B")
+        elif self.codec == "jpeg":
             from PIL import Image
 
             image = Image.frombytes(
@@ -173,12 +184,9 @@ class ScreenCapture:
             )
             if (w, h) != (r.w, r.h):
                 image = image.resize((r.w, r.h), Image.Resampling.BILINEAR)
-            if self.codec == "jpeg":
-                out = BytesIO()
-                image.save(out, format="JPEG", quality=self.jpeg_quality)
-                pixels, fmt = out.getvalue(), "jpeg"
-            else:
-                pixels, fmt = image.tobytes(), "raw"
+            out = BytesIO()
+            image.save(out, format="JPEG", quality=self.jpeg_quality)
+            pixels, fmt = out.getvalue(), "jpeg"
         end = now_ns()
         self.last_grab_ms = (grabbed - start) / 1e6
         self.last_encode_ms = (end - grabbed) / 1e6

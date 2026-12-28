@@ -46,7 +46,10 @@ class LocalPipelineTransport:
     def send_video(self, packet):
         if not packet.timestamp_client_send_ns:
             packet.timestamp_client_send_ns = now_ns()
+        overwritten = self._frame_slot.overwrites
         self._frame_slot.put(packet)
+        if self._frame_slot.overwrites != overwritten:
+            self._session.diagnostics.drop("input_overwrites")
 
     def get_control(self, timeout):
         return self._control_slot.get(timeout)
@@ -65,8 +68,10 @@ class LocalPipelineTransport:
                     return
                 ts = packet.timestamp_capture_ns
                 cutoff_before = session.cutoff
-                if not session.accepts(ts) or not 0 <= now_ns() - ts <= limit:
+                accepted = session.accepts(ts)
+                if not accepted or not 0 <= now_ns() - ts <= limit:
                     self._dropped_stale += 1
+                    session.diagnostics.drop("stale_before" if accepted else "invalidated")
                     continue
                 if cutoff != cutoff_before:
                     self._pipeline.reset()
@@ -75,13 +80,19 @@ class LocalPipelineTransport:
                     self._pipeline.detector.det_conf = session.settings.conf or initial_conf
                 control = self._pipeline.run(packet, packet.timestamp_client_send_ns)
                 end = now_ns()
-                if session.accepts(ts) and 0 <= end - ts <= limit:
+                accepted = session.accepts(ts)
+                if accepted and 0 <= end - ts <= limit:
                     overdue = 0
                     self.last_control_ts_ns = end
+                    overwritten = self._control_slot.overwrites
                     self._control_slot.put(control)
+                    if self._control_slot.overwrites != overwritten:
+                        session.diagnostics.drop("result_overwrites")
+                    session.publish_preview(packet, control, end)
                 else:
                     self._dropped_stale += 1
-                    if session.accepts(ts) and end - ts > limit:
+                    session.diagnostics.drop("stale_after" if accepted else "invalidated")
+                    if accepted and end - ts > limit:
                         overdue += 1
                         if overdue == 5:
                             self._log(
@@ -108,6 +119,7 @@ def load_local_pipeline(
     model=None,
     device=None,
     precision=None,
+    tune=None,
 ):
     from server.main import build_pipeline, effective_args_from_config
 
@@ -135,6 +147,8 @@ def load_local_pipeline(
             args.device = device
         if session and session.settings.conf is not None:
             args.det_conf = session.settings.conf
+        if tune is not None:
+            tune.apply(args)
         args.log = log
         pipeline = build_pipeline(args)
         pipeline.detector.warmup()
@@ -153,14 +167,16 @@ def build_local_transport(
     device=None,
     precision=None,
     max_age_ms=None,
+    tune=None,
 ):
     pipeline, args = load_local_pipeline(
-        server_config, log=log, session=session, model=model, device=device, precision=precision
+        server_config, log=log, session=session, model=model, device=device, precision=precision, tune=tune
     )
+    pipeline.desktop_mode = True
     return LocalPipelineTransport(
         pipeline,
         session=session,
         log=log,
         max_frame_age_ms=min(args.max_frame_age_ms, max_age_ms or args.max_frame_age_ms),
-        metrics_interval_s=args.metrics_interval_s,
+        metrics_interval_s=0,
     )

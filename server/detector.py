@@ -5,7 +5,7 @@ import os
 import time
 from dataclasses import dataclass, field
 
-from .pose import COCO_HEAD_KEYPOINTS, select_head
+from .pose import COCO_HEAD_KEYPOINTS, HeadLandmarks, select_head
 from .protocol import VideoPacket
 
 
@@ -29,6 +29,21 @@ class PoseDetection:
     head_confidence: float = 0.0
     keypoint_valid: bool = False
     visible_count: int = 1
+    head_landmarks: HeadLandmarks = ()
+
+    def __post_init__(self):
+        # Older recorded detections only have the raw COCO arrays. Recover the
+        # subset only when the default selection agrees with their saved center.
+        if self.keypoint_valid and len(self.keypoints_xy) and not self.head_landmarks:
+            head = select_head(self.keypoints_xy, self.keypoints_conf)
+            if (
+                head
+                and head.valid
+                and head.valid_count == self.visible_count
+                and math.isclose(head.x, self.head_x)
+                and math.isclose(head.y, self.head_y)
+            ):
+                self.head_landmarks = head.landmarks
 
     @property
     def x1(self) -> float:
@@ -134,6 +149,7 @@ class NullDetector(Detector):
             head_confidence=head.confidence if head and head.valid else 0.0,
             keypoint_valid=bool(head and head.valid),
             visible_count=head.valid_count if head else 0,
+            head_landmarks=head.landmarks if head else (),
         )
         self._frame += 1
         return [det]
@@ -269,6 +285,7 @@ class UltralyticsPoseDetector(Detector):
                         head_confidence=head.confidence if head else 0.0,
                         keypoint_valid=bool(head and head.valid),
                         visible_count=head.valid_count if head else 0,
+                        head_landmarks=head.landmarks if head else (),
                     )
                 )
         return detections

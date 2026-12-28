@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 from collections.abc import Sequence
 from typing import Any
@@ -82,6 +83,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--metrics-interval-s", type=float)
     parser.add_argument("--min-keypoint-conf", type=float)
     parser.add_argument("--min-head-conf", type=float)
+    parser.add_argument(
+        "--visibility-memory-s",
+        type=float,
+        help="Seconds to retain head landmark offsets through partial occlusion (0 disables)",
+    )
     parser.add_argument("--max-target-speed", type=float, help="head jump gate speed allowance in px/s")
     parser.add_argument("--lost-after-frames", type=int)
     return parser.parse_args(argv)
@@ -116,6 +122,16 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
     track_low = float(cfg_resolve(raw.track_low_thresh, config, "tracker.track_low_thresh", 0.1))
     det_conf_raw = cfg_get(config, "model.det_conf", None)
     det_conf = track_low if det_conf_raw is None else float(det_conf_raw)
+    memory = float(
+        cfg_resolve(
+            getattr(raw, "visibility_memory_s", None),
+            config,
+            "pose.visibility_memory_s",
+            KeypointFilterConfig().visibility_memory_s,
+        )
+    )
+    if not math.isfinite(memory) or memory < 0:
+        raise ValueError("pose.visibility_memory_s must be a finite non-negative duration")
     protocol = cfg_resolve(raw.protocol, config, "service.protocol", "quic")
     if protocol not in ("udp", "tcp", "quic"):
         print(f"[config] service.protocol={protocol!r} is not implemented; using QUIC")
@@ -161,6 +177,7 @@ def build_effective_args(raw: argparse.Namespace) -> argparse.Namespace:
             cfg_resolve(raw.max_target_speed, config, "pose.max_target_speed_px_per_s", 30000.0)
         ),
         min_visible_head_keypoints=int(cfg_get(config, "pose.min_visible_head_keypoints", 1)),
+        visibility_memory_s=memory,
         imgsz=_resolve_imgsz(cfg_get(config, "model.input_size", 640)),
         kp_x=float(kp),
         kd_x=float(kd),
@@ -330,6 +347,9 @@ def build_pipeline(args: argparse.Namespace) -> InferencePipeline:
             KeypointFilterConfig(
                 min_head_conf=args.min_head_conf,
                 min_visible_head_keypoints=args.min_visible_head_keypoints,
+                visibility_memory_s=getattr(
+                    args, "visibility_memory_s", KeypointFilterConfig().visibility_memory_s
+                ),
                 max_target_speed_px_per_s=args.max_target_speed_px_per_s,
             )
         ),

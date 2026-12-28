@@ -28,6 +28,7 @@ class ExecutorLimits:
     ff_tau_ms: float = 40.0
     max_extra_lead_ms: float = 80.0
     coast_max_ms: float = 80.0
+    early_lead_correction: float = 1.0  # Fraction of excess lead to remove (0 keeps it).
 
 
 @dataclass(slots=True)
@@ -319,7 +320,17 @@ class AimSelector:
                     self._head_vy = 0.0
             self._head_prev = (control.head_x, control.head_y, sample_s)
 
-        lead_s = self.limits.predict_lead_trust_s + extra_lead_s
+        if extra_lead_s < 0 and self._head_prev is not None:
+            # The estimator can cap a large projected offset. Rewind only the
+            # forward component available since the last observation, never
+            # through it (or further behind a measurement on reversal).
+            vx, vy = control.predicted_vx, control.predicted_vy
+            speed_sq = vx * vx + vy * vy
+            if speed_sq > 0:
+                px, py, _ = self._head_prev
+                along = (control.predicted_x - px) * vx + (control.predicted_y - py) * vy
+                extra_lead_s = max(extra_lead_s, -max(0.0, along) / speed_sq)
+        lead_s = max(0.0, self.limits.predict_lead_trust_s + extra_lead_s)
         point, self._last_keypoint_ts_s = _select_aim_point(
             control,
             ctx,
@@ -361,6 +372,7 @@ class CursorExecutor:
                 self.stop()
                 return
             self._measurement = self._capture
+            self._base_horizon_ms = getattr(control, "pred_horizon_ms", 0.0)
         if not self._fresh():
             self.stop()
             return
@@ -414,25 +426,32 @@ class CursorExecutor:
                 self.pointer.move(x + dx, y + dy)
 
     def _residual_lead_s(self, control: ControlPacket) -> float:
-        """Seconds of UNMODELED frame age: (now − capture_ts) minus the
-        horizon the server already predicted ahead, clamped to
-        [0, max_extra_lead_ms]. Both timestamps live on this machine's clock
-        (capture is stamped client-side in every mode), so this is skew-free.
-        Old servers publish pred_horizon_ms=0 → returns 0 → legacy behaviour."""
-        cap = max(0.0, self.limits.max_extra_lead_ms) / 1000.0
-        horizon_ms = float(getattr(control, "pred_horizon_ms", 0.0))
-        if cap <= 0.0 or horizon_ms <= 0.0 or not control.timestamp_capture_ns:
+        """Align predictions with application time on the client clock.
+
+        For a hold, the server horizon includes elapsed time since the last
+        measurement. That interval predates this capture. Reuse the most
+        recent fresh horizon for this target so even overwritten results do
+        not add or subtract that interval twice.
+        """
+        cap = self.limits.max_extra_lead_ms / 1000.0
+        horizon_ms = getattr(control, "pred_horizon_ms", 0.0)
+        if cap <= 0 or horizon_ms <= 0 or not control.timestamp_capture_ns:
             return 0.0
-        age_s = (now_ns() - control.timestamp_capture_ns) / 1e9
-        extra = age_s - horizon_ms / 1000.0
-        if extra <= 0.0:
-            return 0.0
-        return min(cap, extra)
+        if not control.keypoint_valid:
+            horizon_ms = self._base_horizon_ms
+            if horizon_ms <= 0:
+                return 0.0
+        age_s = max(0, now_ns() - control.timestamp_capture_ns) / 1e9
+        correction = age_s - horizon_ms / 1000.0
+        if correction < 0:
+            correction *= min(1.0, max(0.0, self.limits.early_lead_correction))
+        return min(cap, max(-cap, correction))
 
     def stop(self) -> None:
         self._planner.reset()
         self._selector.reset()
         self._capture = self._measurement = 0
+        self._base_horizon_ms = 0.0
         self._target = None
         self._coast_basis = None
 
@@ -513,12 +532,8 @@ def _select_aim_point(
         point, anchor = _resolve_target_point(
             control, ctx, now_s, last_keypoint_ts_s, max_predict_age_ms
         )
-        if point is not None and extra_lead_s > 0.0:
-            # Hold frame followed beyond the server's horizon: keep walking
-            # the prediction along the server velocity for the residual age.
-            # Bounded by max_extra_lead_ms upstream and max_predict_age_ms
-            # here (point is None past it), on top of the server's own
-            # 260 px offset clamp — the coast can lead, never run away.
+        if point is not None and extra_lead_s != 0.0:
+            # Correct the capture-to-apply delay without refreshing the age gate.
             point = (
                 point[0] + control.predicted_vx * extra_lead_s / ctx.scale,
                 point[1] + control.predicted_vy * extra_lead_s / ctx.scale,

@@ -17,6 +17,7 @@ from .pacing import FramePacer, timer_resolution
 from .platform_io import make_pointer, select_platform
 from .session import Session, Settings
 from .transport import TcpClient, UdpClient
+from .tuning import TrackingOptions
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT_METRICS = (
@@ -61,12 +62,22 @@ class RunConfig:
     quic_ca_file: str | None = None
     quic_insecure: bool = False
     quic_max_datagram_size: int = 1100
+    replay_path: str | None = None
+    tune: TrackingOptions | None = None
 
     def settings(self):
         return Settings(self.conf, self.limits.speed_x, self.limits.speed_y, self.fps)
 
     def validate(self):
         self.settings()
+        if self.tune is not None:
+            self.tune.validate()
+        if self.replay_path is not None:
+            if not self.local_enabled or self.execute or self.roi is not None or self.capture_output_index:
+                raise ValueError("视频回放只支持本机观察，请关闭鼠标授权并清空屏幕区域")
+            from .replay import local_video_path
+
+            local_video_path(self.replay_path)
         if self.roi is not None:
             Roi(*self.roi)
         if not 0 < self.max_control_age_ms <= 2000 or not 0 < self.watchdog_ms <= 2000:
@@ -229,6 +240,7 @@ def _create_transport(cfg, log=print, session=None):
             precision=cfg.precision,
             model=cfg.model,
             max_age_ms=cfg.max_control_age_ms,
+            tune=cfg.tune,
         ), "local"
 
     if cfg.protocol == "quic":
@@ -256,18 +268,24 @@ def _create_transport(cfg, log=print, session=None):
 def run(cfg: RunConfig, stop_event=None, log=print, *, session=None):
     """Capture on this thread. Model and actuator state each have exactly one owner."""
     cfg.validate()
-    host = select_platform(cfg.platform)
     session = session or Session(cfg.settings(), stop_event)
-    codec = "jpeg" if not cfg.local_enabled or cfg.codec == "jpeg" else "raw"
-    capture = ScreenCapture(
-        Roi(*cfg.roi) if cfg.roi else None,
-        cfg.jpeg_quality,
-        host == "windows" and cfg.capture_method == "native_dxgi",
-        cfg.capture_output_index,
-        codec,
-        log,
-        cfg.capture_method,
-    )
+    if cfg.replay_path is not None:
+        from .replay import VideoReplay
+
+        host = "replay"
+        capture = VideoReplay(cfg.replay_path, session, log)
+    else:
+        host = select_platform(cfg.platform)
+        codec = "jpeg" if not cfg.local_enabled or cfg.codec == "jpeg" else "raw"
+        capture = ScreenCapture(
+            Roi(*cfg.roi) if cfg.roi else None,
+            cfg.jpeg_quality,
+            host == "windows" and cfg.capture_method == "native_dxgi",
+            cfg.capture_output_index,
+            codec,
+            log,
+            cfg.capture_method,
+        )
     transport = thread = None
     try:
         capture.prepare()
@@ -280,7 +298,7 @@ def run(cfg: RunConfig, stop_event=None, log=print, *, session=None):
             if pointer
             else DryRunExecutor()
         )
-        metrics = MetricsRegistry(CLIENT_METRICS)
+        metrics = MetricsRegistry(CLIENT_METRICS) if cfg.metrics_interval_s > 0 else None
         loop = ControlLoop(
             executor,
             metrics,
@@ -303,8 +321,10 @@ def run(cfg: RunConfig, stop_event=None, log=print, *, session=None):
             daemon=True,
         )
         thread.start()
-        with timer_resolution(cfg.timer_resolution_ms):
+        with timer_resolution(0 if cfg.replay_path is not None else cfg.timer_resolution_ms):
             _capture_loop(session, transport, capture, metrics, cfg.metrics_interval_s, log)
+        if cfg.replay_path is not None and capture.eof and not session.stop.is_set():
+            capture.wait_for_last_result(cfg.max_control_age_ms)
     except KeyboardInterrupt:
         log("停止")
     finally:
@@ -327,12 +347,16 @@ def _capture_loop(session, transport, capture, metrics, interval, log):
         if cutoff != session.cutoff:
             pacer.reset()
             cutoff = session.cutoff
-        pacer.period = 1 / session.settings.fps
+        # File sources follow their native clock and sample frames at the requested cap.
+        pacer.period = 1 / (session.replay_fps or session.settings.fps)
         pacer.wait()
         if session.stop.is_set() or session.paused:
             continue
         packet = capture.capture()
+        if session.replay_fps and capture.eof:
+            break
         if packet is not None and session.accepts(packet.timestamp_capture_ns):
+            session.diagnostics.capture()
             sent = now_ns()
             packet.timestamp_client_send_ns = sent
             try:
@@ -344,10 +368,11 @@ def _capture_loop(session, transport, capture, metrics, interval, log):
                 if session.stop.wait(0.25):
                     break
                 continue
-            count += 1
-            metrics.record_ns("capture_to_send", packet.timestamp_capture_ns, sent)
-            metrics.record_value("grab", capture.last_grab_ms)
-            metrics.record_value("encode", capture.last_encode_ms)
+            if metrics is not None:
+                count += 1
+                metrics.record_ns("capture_to_send", packet.timestamp_capture_ns, sent)
+                metrics.record_value("grab", capture.last_grab_ms)
+                metrics.record_value("encode", capture.last_encode_ms)
         if interval > 0 and (elapsed := time.monotonic() - started) >= interval:
             session.capture_fps = count / elapsed
             log(f"[capture] {session.capture_fps:.1f} FPS " + metrics.format_line())
@@ -370,7 +395,7 @@ class ControlLoop:
     def __init__(
         self,
         executor: object,
-        metrics: MetricsRegistry,
+        metrics: MetricsRegistry | None,
         *,
         max_control_age_ms: float,
         watchdog_ms: float,
@@ -394,7 +419,8 @@ class ControlLoop:
         self.hotkey_held_prev = False
 
     def record_decision(self, control, end):
-        self._metrics.record_ns("decision", control.timestamp_capture_ns, end)
+        if self._metrics is not None:
+            self._metrics.record_ns("decision", control.timestamp_capture_ns, end)
 
     def tick(
         self,
@@ -415,7 +441,8 @@ class ControlLoop:
         if control is not None:
             if control.frame_id <= self.last_applied_frame:
                 return
-            _record_rtt(self._metrics, control, now_ns_value)
+            if self._metrics is not None:
+                _record_rtt(self._metrics, control, now_ns_value)
             self.last_capture_ns = control.timestamp_capture_ns
             self.last_applied_frame = control.frame_id
             stop_reason = _why_stop(control, now_ns_value, self._max_control_age_ms)
@@ -490,11 +517,16 @@ def _control_exec_loop(loop, transport, session, pointer=None, poll_timeout_s=0.
                 control.timestamp_capture_ns <= cutoff or control.timestamp_capture_ns < pressed_since
             ):
                 control = None
+            previous_frame = loop.last_applied_frame
             loop.tick(control, held, current, transport.last_control_ts_ns)
-            if control:
+            if control and control.frame_id > previous_frame:
                 end = now_ns()
-                session.latest = (control, end)
                 loop.record_decision(control, end)
+                session.diagnostics.decision(control, end)
+                session.latest = (control, end)
+                if session.replay_fps:
+                    with session.condition:
+                        session.condition.notify_all()
     except Exception as exc:
         session.cancel(exc)
     finally:

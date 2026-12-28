@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from scipy.optimize import linear_sum_assignment
 
 from .detector import PoseDetection
+from .pose import HeadLandmarks
 
 
 @dataclass(slots=True)
@@ -26,6 +27,7 @@ class Track:
     visible_count: int = 1
     vx_pf: float = 0.0
     vy_pf: float = 0.0
+    head_landmarks: HeadLandmarks = ()
 
     @property
     def center_x(self) -> float:
@@ -90,6 +92,7 @@ class Tracker(ABC):
         track.hits += 1
         track.visible_count = det.visible_count
         track.keypoint_valid = accept_head and det.keypoint_valid
+        track.head_landmarks = det.head_landmarks if track.keypoint_valid else ()
         if accept_head:
             track.head_x = det.head_x
             track.head_y = det.head_y
@@ -111,6 +114,7 @@ class Tracker(ABC):
             head_confidence=det.head_confidence,
             keypoint_valid=det.keypoint_valid,
             visible_count=det.visible_count,
+            head_landmarks=det.head_landmarks,
         )
         self._next_id += 1
         self._tracks[track.track_id] = track
@@ -164,7 +168,7 @@ def _iou_box(
 
 
 class ByteTracker(Tracker):
-    """Match confident detections first. Weaker ones can only refresh active tracks."""
+    """Prefer strong matches. Weak boxes can continue, but never create, an ID."""
 
     def update(self, detections: list[PoseDetection]) -> list[Track]:
         cfg = self.config
@@ -200,10 +204,17 @@ class ByteTracker(Tracker):
 
         if low_dets and un_tr1:
             active = [track_list[i] for i in un_tr1 if track_list[i].lost_count == 0]
-            matches, _, _ = self._associate(low_dets, active)
+            matches, remaining, _ = self._associate(low_dets, active)
             for di, ti in matches:
                 self._absorb(active[ti], low_dets[di], stage=2)
                 matched_track_ids.add(active[ti].track_id)
+            # One missed detection used to make all subsequent weak matches
+            # invisible until the detector returned a high score again.
+            recent = [track_list[i] for i in un_tr1 if 1 <= track_list[i].lost_count <= 2]
+            if remaining and recent:
+                for det, track in self._recover_recent([low_dets[i] for i in remaining], recent):
+                    self._absorb(track, det, stage=2)
+                    matched_track_ids.add(track.track_id)
 
         self._age_unmatched(track_list, matched_track_ids)
         for di in un_det1:
@@ -211,6 +222,32 @@ class ByteTracker(Tracker):
             if di not in matched_high_dets and det.confidence >= cfg.new_track_thresh:
                 self._spawn(det)
         return [t for t in self._tracks.values() if t.lost_count == 0]
+
+    def _recover_recent(self, detections, tracks):
+        """Require unique, mutually unambiguous overlap after a short gap."""
+        gate = max(0.50, self.config.match_iou_thresh)
+        boxes = [(t, self._projected_box(t)) for t in tracks]
+        pairs = []
+        seen, ambiguous = set(), set()
+        for det in detections:
+            if not (
+                det.keypoint_valid and det.head_confidence >= self.config.min_head_conf
+                and det.visible_count >= 2 and det.box_confidence >= 0.25
+            ):
+                continue
+            candidates = [
+                t for t, box in boxes
+                if t.class_id == det.class_id and _iou_box(det.bbox_xyxy, box) >= gate
+            ]
+            if len(candidates) != 1:
+                ambiguous.update(t.track_id for t in candidates)
+                continue
+            track = candidates[0]
+            if track.track_id in seen:
+                ambiguous.add(track.track_id)
+            seen.add(track.track_id)
+            pairs.append((det, track))
+        return [(d, t) for d, t in pairs if t.hits >= 2 and t.track_id not in ambiguous]
 
     def _associate(
         self,

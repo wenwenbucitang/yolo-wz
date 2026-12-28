@@ -31,6 +31,8 @@ pose:
   max_target_speed_px_per_s: 30000.0
   center_select_weight: 0.6
   min_visible_head_keypoints: 1
+  # 短暂遮挡时按可见点纠正中心偏移，后半段逐渐减弱。设为 0 关闭。
+  visibility_memory_s: 0.20
 
 tracker:
   type: bytetrack
