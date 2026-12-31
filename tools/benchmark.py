@@ -49,7 +49,10 @@ def stats(data):
 def frames(dataset):
     out = []
     for path in sorted((dataset / "images/val").glob("*.jpg")):
-        src = cv2.imread(str(path))
+        # Read with Python to preserve Windows paths outside the active system code page.
+        src = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
+        if src is None:
+            raise ValueError(f"Could not decode validation image {path.name}")
         h, w = src.shape[:2]
         s = 640 / max(w, h)
         nw, nh = round(w * s), round(h * s)
@@ -58,7 +61,11 @@ def frames(dataset):
         picture[y : y + nh, x : x + nw] = cv2.resize(src, (nw, nh))
         buf = cv2.cvtColor(picture, cv2.COLOR_BGR2BGRA).tobytes()
         labels = []
-        for line in (dataset / "labels/val" / path.with_suffix(".txt").name).read_text().splitlines():
+        for line in (
+            (dataset / "labels/val" / path.with_suffix(".txt").name)
+            .read_text(encoding="utf-8")
+            .splitlines()
+        ):
             _, cx, cy, bw, bh, *kpts = map(float, line.split())
             box = np.array([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2]) * [nw, nh, nw, nh] + [
                 x,

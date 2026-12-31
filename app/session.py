@@ -32,6 +32,10 @@ class Session:
         self.paused = False
         self.cutoff = 0
         self.error = None
+        self.ready = False
+        self.replay_finished = False
+        self.backend: tuple[str, str] | None = None
+        self.degraded = False
         self.latest = None
         self.capture_fps = 0.0
         self.replay_fps = 0.0

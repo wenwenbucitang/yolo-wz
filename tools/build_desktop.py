@@ -24,6 +24,8 @@ def main():
         executable = "Contents/MacOS/YoloWZ" if sys.platform == "darwin" else "YoloWZ.exe"
         if not (product / executable).is_file():
             raise RuntimeError(f"Missing executable in {product}")
+        # Verify the candidate away from the source tree before touching the previous build.
+        subprocess.run([str(product / executable), "--check"], cwd=work, check=True, timeout=180)
         if target.exists():
             target.rename(work / "previous")
         try:
@@ -66,7 +68,10 @@ def build(work):
         "IPython",
     ]
     # TorchVision loads these with torch.ops.load_library, outside normal Python imports.
-    torchvision = Path(find_spec("torchvision").origin).parent
+    spec = find_spec("torchvision")
+    if not spec or not spec.origin:
+        raise RuntimeError("torchvision is required for desktop builds. Check the locked environment.")
+    torchvision = Path(spec.origin).parent
     for pattern in ("_C*.so", "_C*.pyd", "image*.so", "image*.pyd"):
         for extension in torchvision.glob(pattern):
             cmd += ["--add-binary", f"{extension}{os.pathsep}torchvision"]

@@ -79,6 +79,22 @@ L 在该样本上的精确率与召回率均为 85.71%，匹配框内关键点�
 - 首轮 180 秒回放记录进程 CPU 59.37%，整机 GPU 77.67%（338 次采样），RSS 按约 1 Hz 采样，首 / 峰 / 末为 848.1 / 859.2 / 859.2 MiB。
 - [首轮顺序压力测试](benchmarks/soak-l.json) 连续完成 24,000 帧，历时 321.618 秒，平均 13.40 ms，P95 14.09 ms，P99 22.40 ms，74.62 FPS。RSS 从 849.4 增至 869.6 MiB。测试工具也保留计时样本，两轮测试都不足以判断是否存在慢性泄漏或数小时后的热降频。
 
+## 跨平台观察自检
+
+在仓库根目录使用已安装开发依赖的环境。以下命令重复提交一张 640 × 640 合成黑帧，不读桌面，不需要数据集，不启用输出。测试限时从第一帧开始，不含模型预热。
+
+```sh
+python tools/stream_check.py --black --model l --fps 15 --seconds 3 --device auto --precision auto --output smoke.json
+python tools/stream_check.py --black --model l --fps 15 --seconds 3 --device cpu --precision fp32 --output smoke-cpu.json
+```
+
+[本轮 macOS 冒烟记录](benchmarks/observation-smoke-black.json) 使用 L 权重、MPS FP16，3.010 秒内输入 45 帧，产生 45 条决策。黑帧没有人体，丢失也计入决策。这一轮只验证软件链路和报告生成，不能用于判断检测质量、长时间稳定性或与上文顺序回放的速度差。
+
+- 报告记录结束时使用的设备、精度、对应权重 SHA-256、版本、输入与决策数。发生降级时查阅运行日志，混用后端的一轮不要当作单一设备结果比较。
+- `input_to_decision_ms` 对本次所有产生决策的帧做均值与线性插值分位数统计。零决策时该字段为 `null`，保存报告后以非零状态退出。窗口诊断另用最近最多 512 个有效时延样本。
+- `frames_without_decision` 是输入数减决策数。`drops` 分列输入覆盖、结果覆盖、推理前后超时和失效。停止时仍可能有未处理的帧，不能把差额全部解释为超时。
+- 跨机比较时固定输入、权重哈希、FPS、时效、设备和精度，重复运行并分别保存报告。本轮没有 Windows 实机数据。
+
 ## 复现
 
 安装 `dev` 依赖，下载 [COCO8-Pose 测试集](https://github.com/ultralytics/assets/releases/download/v0.0.0/coco8-pose.zip)，解压到 `.venv/coco8-pose/`，或用 `--dataset` 指向包含 `images/val` 与 `labels/val` 的目录。输入文件 SHA-256 如下。

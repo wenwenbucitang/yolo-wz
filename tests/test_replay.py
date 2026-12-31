@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from app.local_pipeline import LocalPipelineTransport
-from app.main import RunConfig, run
+from app.main import RunConfig, build_run_config, parse_args, run
 from app.replay import VideoReplay
 from app.session import Session, Settings
 from server.protocol import ControlPacket
@@ -32,6 +32,44 @@ class ReplayTests(unittest.TestCase):
                 writer.write(np.full((size[1], size[0], 3), index % 10 * 20, dtype=np.uint8))
         finally:
             writer.release()
+
+    def test_replay_cli_never_falls_through_to_desktop(self):
+        self.path.touch()
+        for options in (["--mode", "remote"], ["--execute"], ["--roi", "0", "0", "10", "10"]):
+            cfg = build_run_config(parse_args(["--replay", str(self.path), *options]))
+            with self.assertRaises(ValueError):
+                cfg.validate()
+        cfg = build_run_config(parse_args(["--replay", str(self.path)]))
+        self.assertEqual(cfg.replay_path, str(self.path))
+        cfg.validate()
+        session = Session(cfg.settings())
+        session.cancel()
+        with patch("app.replay.VideoReplay") as source:
+            run(cfg, session=session)
+        source.assert_not_called()
+
+    def test_close_failure_still_stops_inference_and_control(self):
+        self.write_clip(count=1)
+        cfg, session, pipeline, transport = self.setup_engine()
+
+        def reply(packet, _):
+            ts = packet.timestamp_capture_ns
+            return ControlPacket(1, ts, ts, ts, ts, ts, ts, False, -1, 0, 0, 0, "lost", 0)
+
+        pipeline.run.side_effect = reply
+        original = VideoReplay.close
+
+        def fail_after_close(source):
+            original(source)
+            raise OSError("decoder close failed")
+
+        with (
+            patch.object(VideoReplay, "close", fail_after_close),
+            self.assertRaisesRegex(OSError, "decoder close"),
+        ):
+            run(cfg, session=session, log=lambda _: None)
+        self.assertFalse(transport._thread.is_alive())
+        self.assertTrue(session.stop.is_set())
 
     def test_observe_only_config(self):
         self.path.touch()

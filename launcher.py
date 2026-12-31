@@ -6,22 +6,28 @@ import sys
 
 def main():
     multiprocessing.freeze_support()
-    from app.gui import Window
+    try:
+        from app.gui import Window, preflight
+    except ImportError as exc:
+        raise SystemExit(f"无法加载 {exc.name}，请使用带 Tk 的 Python 3.12 并检查项目依赖。") from exc
 
     if sys.argv[1:] == ["--check"]:
         from app.local_pipeline import LocalPipelineTransport, load_local_pipeline
         from server.protocol import VideoPacket, now_ns
 
-        window = Window()
+        window = Window(hidden=True)
         try:
-            window.root.withdraw()
             window.root.update_idletasks()
             cfg = window.build()
-            cfg.validate()
+            preflight(cfg)
         finally:
-            window.root.destroy()
+            window.close()
         pipeline, _ = load_local_pipeline(
-            cfg.local_server_config, model=cfg.model, device=cfg.device, precision=cfg.precision
+            cfg.local_server_config,
+            model=cfg.model,
+            device=cfg.device,
+            precision=cfg.precision,
+            tune=cfg.tune,
         )
         # Exercise the queue even on CPUs that miss the live output deadline.
         worker = LocalPipelineTransport(pipeline, max_frame_age_ms=10_000, metrics_interval_s=0)
@@ -38,8 +44,16 @@ def main():
             worker.close()
         print("Desktop check OK")
     else:
-        Window().root.mainloop()
+        from app.gui import main as gui_main
+
+        gui_main()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        if getattr(sys, "frozen", False) and sys.argv[1:] == ["--check"]:
+            # A windowed PyInstaller error dialog would block unattended verification.
+            raise SystemExit(1) from None
+        raise

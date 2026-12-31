@@ -16,6 +16,16 @@ class LocalPipelineError(RuntimeError):
     pass
 
 
+def _report_backend(session, detector):
+    device = getattr(detector, "device", None)
+    precision = getattr(detector, "precision", None)
+    if isinstance(device, str) and isinstance(precision, str):
+        current = (device, precision)
+        if session.backend is not None and session.backend != current:
+            session.degraded = True
+        session.backend = current
+
+
 class LocalPipelineTransport:
     is_local = True
 
@@ -80,6 +90,7 @@ class LocalPipelineTransport:
                     self._pipeline.detector.det_conf = session.settings.conf or initial_conf
                 control = self._pipeline.run(packet, packet.timestamp_client_send_ns)
                 end = now_ns()
+                _report_backend(session, self._pipeline.detector)
                 accepted = session.accepts(ts)
                 if accepted and 0 <= end - ts <= limit:
                     overdue = 0
@@ -151,7 +162,17 @@ def load_local_pipeline(
             tune.apply(args)
         args.log = log
         pipeline = build_pipeline(args)
+        if session and session.stop.is_set():
+            return pipeline, args
         pipeline.detector.warmup()
+        if session:
+            _report_backend(session, pipeline.detector)
+            if session.backend:
+                active_device, active_precision = session.backend
+                if (args.device != "auto" and not active_device.startswith(args.device)) or (
+                    args.precision == "fp16" and active_precision == "fp32"
+                ):
+                    session.degraded = True
     except Exception as exc:
         raise LocalPipelineError(f"Local model unavailable ({path}): {exc}") from exc
     log("[local] 模型预热完成")
@@ -170,7 +191,13 @@ def build_local_transport(
     tune=None,
 ):
     pipeline, args = load_local_pipeline(
-        server_config, log=log, session=session, model=model, device=device, precision=precision, tune=tune
+        server_config,
+        log=log,
+        session=session,
+        model=model,
+        device=device,
+        precision=precision,
+        tune=tune,
     )
     pipeline.desktop_mode = True
     return LocalPipelineTransport(

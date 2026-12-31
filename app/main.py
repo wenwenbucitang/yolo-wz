@@ -5,6 +5,7 @@ import math
 import threading
 import time
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -73,7 +74,12 @@ class RunConfig:
         if self.tune is not None:
             self.tune.validate()
         if self.replay_path is not None:
-            if not self.local_enabled or self.execute or self.roi is not None or self.capture_output_index:
+            if (
+                not self.local_enabled
+                or self.execute
+                or self.roi is not None
+                or self.capture_output_index
+            ):
                 raise ValueError("视频回放只支持本机观察，请关闭鼠标授权并清空屏幕区域")
             from .replay import local_video_path
 
@@ -112,6 +118,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Desktop vision client")
     parser.add_argument("--config", help="YAML config path; CLI values override it")
     parser.add_argument("--mode", choices=("local", "remote"))
+    parser.add_argument("--replay", metavar="FILE", help="Observe one local video instead of the screen")
     parser.add_argument("--local-server-config")
     parser.add_argument("--platform", choices=("auto", "windows", "macos"))
     parser.add_argument("--model")
@@ -204,6 +211,7 @@ def build_run_config(raw):
         platform=opt("platform", "capture.platform", "auto"),
         local_enabled=raw.mode == "local" if raw.mode else bool(cfg_get(config, "local.enabled", True)),
         local_server_config=path("local_server_config", "local.server_config"),
+        replay_path=getattr(raw, "replay", None),
         model=raw.model,
         device=raw.device,
         precision=raw.precision,
@@ -269,6 +277,8 @@ def run(cfg: RunConfig, stop_event=None, log=print, *, session=None):
     """Capture on this thread. Model and actuator state each have exactly one owner."""
     cfg.validate()
     session = session or Session(cfg.settings(), stop_event)
+    if session.stop.is_set():
+        return
     if cfg.replay_path is not None:
         from .replay import VideoReplay
 
@@ -289,6 +299,8 @@ def run(cfg: RunConfig, stop_event=None, log=print, *, session=None):
     transport = thread = None
     try:
         capture.prepare()
+        if session.stop.is_set():
+            return
         pointer = make_pointer(host, cfg.hotkey) if cfg.execute else None
         limits = replace(
             cfg.limits, coast_max_ms=min(cfg.limits.coast_max_ms, max(0, cfg.watchdog_ms - 10))
@@ -321,19 +333,23 @@ def run(cfg: RunConfig, stop_event=None, log=print, *, session=None):
             daemon=True,
         )
         thread.start()
+        session.ready = True
         with timer_resolution(0 if cfg.replay_path is not None else cfg.timer_resolution_ms):
             _capture_loop(session, transport, capture, metrics, cfg.metrics_interval_s, log)
         if cfg.replay_path is not None and capture.eof and not session.stop.is_set():
             capture.wait_for_last_result(cfg.max_control_age_ms)
+            session.replay_finished = not session.stop.is_set()
     except KeyboardInterrupt:
         log("停止")
     finally:
         session.cancel()
-        capture.close()
-        if transport:
-            transport.close()
-        if thread and thread.ident is not None:
-            thread.join()
+        # Always unblock and join both consumers, even if a native close fails.
+        with ExitStack() as cleanup:
+            if thread and thread.ident is not None:
+                cleanup.callback(thread.join)
+            if transport:
+                cleanup.callback(transport.close)
+            cleanup.callback(capture.close)
     if session.error:
         raise session.error
 

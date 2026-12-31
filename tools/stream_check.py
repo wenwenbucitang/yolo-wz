@@ -1,7 +1,9 @@
 """Exercise the real threaded engine with paced replay or explicitly selected desktop input."""
 
 import argparse
+import hashlib
 import json
+import platform
 import sys
 import threading
 import time
@@ -16,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import main as engine
 from app.capture import Roi, ScreenCapture
 from app.session import Session
-from tools.benchmark import frames, gpu_sample, stats
+from tools.benchmark import frames, gpu_sample, stats, torch, ultralytics
 
 
 def main():
@@ -24,7 +26,13 @@ def main():
     parser.add_argument("--fps", type=float, default=60)
     parser.add_argument("--model", choices=list("sml"), default="l")
     parser.add_argument("--seconds", type=float, default=15)
-    parser.add_argument(
+    parser.add_argument("--device", choices=("auto", "cpu", "mps", "cuda"))
+    parser.add_argument("--precision", choices=("auto", "fp32", "fp16"))
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--black", action="store_true", help="Use a synthetic 640 x 640 black frame, no dataset"
+    )
+    source.add_argument(
         "--screen",
         action="store_true",
         help="Use actual local screen input, without output or recording",
@@ -34,7 +42,10 @@ def main():
     args = parser.parse_args()
     if not 0 < args.seconds <= 3600:
         parser.error("seconds must be in (0,3600]")
-    data = None if args.screen else frames(args.dataset)
+    if args.black:
+        data = [(bytes(640 * 640 * 4), [])]
+    else:
+        data = None if args.screen else frames(args.dataset)
     cfg = engine.build_run_config(
         engine.parse_args(
             [
@@ -49,6 +60,7 @@ def main():
             ]
         )
     )
+    cfg.device, cfg.precision = args.device, args.precision
     session = Session(cfg.settings())
     elapsed = started = 0
     ages = array("d")
@@ -110,10 +122,26 @@ def main():
         done.set()
         if sample.ident:
             sample.join(3)
-    if not ages:
-        raise RuntimeError("No decisions within the configured deadline")
+    diagnostics = session.diagnostics.snapshot()
+    device, precision = session.backend or (None, None)
+    weights = Path(cfg.model)
+    if precision == "engine":
+        weights = weights.with_suffix(".engine")
+    with weights.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
     report = dict(
-        source="screen" if data is None else "paced_replay",
+        source="screen" if args.screen else ("synthetic_black" if args.black else "paced_replay"),
+        source_images=len(data) if data is not None else None,
+        platform=platform.platform(),
+        machine=platform.machine(),
+        python=platform.python_version(),
+        torch=torch.__version__,
+        ultralytics=ultralytics.__version__,
+        device=device,
+        precision=precision,
+        degraded=session.degraded,
+        weights_sha256=digest,
+        client_max_age_ms=cfg.max_control_age_ms,
         model=args.model,
         fps_limit=cfg.fps,
         seconds=round(elapsed, 3),
@@ -121,7 +149,18 @@ def main():
         decisions=len(ages),
         input_fps=round(total / elapsed, 2),
         decision_fps=round(len(ages) / elapsed, 2),
-        input_to_decision_ms=stats(ages),
+        frames_without_decision=total - len(ages),
+        drops={
+            k: diagnostics[k]
+            for k in (
+                "input_overwrites",
+                "result_overwrites",
+                "stale_before",
+                "stale_after",
+                "invalidated",
+            )
+        },
+        input_to_decision_ms=stats(ages) if ages else None,
         cpu_pct=round(100 * (cpu_end - cpu_start) / elapsed, 2),
         gpu_system_pct=round(sum(gpu) / len(gpu), 2) if gpu else None,
         gpu_samples=len(gpu),
@@ -129,7 +168,9 @@ def main():
     )
     print(json.dumps(report))
     if args.output:
-        args.output.write_text(json.dumps(report, indent=2) + "\n")
+        args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if not ages:
+        raise SystemExit("No decisions within the configured deadline")
 
 
 if __name__ == "__main__":

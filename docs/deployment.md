@@ -47,7 +47,7 @@ $python = ".\.venv\Scripts\python.exe"
 - 可选的 TensorRT 路径需在目标 GPU 环境中另行准备 TensorRT 和导出依赖，然后执行 `& $python tools/export_trt.py`。保持 `.engine` 和 `.pt` 同源、同名、同输入尺寸。更换模型或设备后应重新导出。引擎无法加载时会尝试原始权重，显式 FP32 可跳过引擎。尚未在 Windows 真机验证。
 - 打包前如需 DLL，先完成原生构建。运行 `& $python tools/build_desktop.py`，再运行 `Start-Process .\dist\YoloWZ\YoloWZ.exe -ArgumentList '--check' -Wait -PassThru` 并检查退出码。分发整个 `dist\YoloWZ\` 目录，入口是其中的 `YoloWZ.exe`。
 
-两种系统均在目标系统本机打包。构建脚本在临时目录完成打包，成功后替换同名产物并清理中间文件。产物包含两个 YAML、现有 L/M/S 权重、TorchVision 动态扩展和已生成的 Windows DLL。不会打包开发证书、私钥或 TensorRT 引擎。源码安装请保留仓库内模型目录。
+两种系统均在目标系统本机打包。构建脚本在临时目录完成打包，先运行候选应用的 `--check`。若自检失败或超过 180 秒，保留旧版。通过后替换同名产物并清理中间文件。产物包含两个 YAML、现有 L/M/S 权重、TorchVision 动态扩展和已生成的 Windows DLL。不会打包开发证书、私钥或 TensorRT 引擎。源码安装请保留仓库内模型目录。
 
 ## 命令行与配置
 
@@ -59,7 +59,25 @@ python -m app.main --config configs/client.yaml --model model/yolo26s-pose.pt --
 python -m app.main --help
 ```
 
-CLI 选项优先于 YAML。命令行路径相对当前目录，YAML 内部路径相对配置文件目录。命令行同样默认仅观察。仅在确需本地指针输出时显式添加 `--execute`，可用 `--roi x y w h`、`--hotkey right_mouse`、`--speed-x 0.5`、`--speed-y 0.5` 限定会话。按 Esc 或 Ctrl+C 结束。窗口中使用「急停」也可结束会话。
+CLI 选项优先于 YAML。命令行路径相对当前目录，YAML 内部路径相对配置文件目录。命令行同样默认仅观察。仅在确需本地指针输出时显式添加 `--execute`，可用 `--roi x y w h`、`--hotkey right_mouse`、`--speed-x 0.5`、`--speed-y 0.5` 限定会话。按 Esc 或 Ctrl+C 结束。窗口中使用「停止 Esc」也可结束会话。
+
+### 本地视频和隐私
+
+- 窗口中选择「本地视频」后只读所选文件，屏幕区域、显示器和远程地址不会参与本次输入。支持 MP4、MOV、M4V、AVI、MKV 和 WebM，实际解码取决于 OpenCV 的 FFmpeg 支持。请使用可信本机文件，网络链接、共享路径和播放列表不受支持。
+- 命令行可用 `python -m app.main --mode local --replay "本地 样例.avi"`。组合远程模式、`--execute`、显式 ROI 或非零显示器索引会被拒绝。若指定 YAML，注意其中的采集设置同样生效。
+- 窗口只在内存中保存当前设置。输入页「恢复启动设置」会保留当前输入类型，清空文件选择、预览和本次授权，把参数恢复到打开窗口时的值。跟踪页可单独恢复跟踪参数。要修改长期默认值，请在程序关闭后编辑 YAML 并重新自检。应用不会保存系统录屏许可或本次输出授权。
+- 界面日志有行数上限，启动新会话时清空。暂停、停用预览、停止或退出都会清除预览画面。分享问题时请先检查终端输出和截图，命令行报错可能含路径或地址。
+
+### Windows x64 真机验收清单
+
+手动工作流 [windows-observe.yml](../.github/workflows/windows-observe.yml) 使用 Windows Server 2022、x64 Python 3.12 和锁文件，检出到含中文和空格的目录。工作流只测试合成输入与黑帧，不上传构建产物。它需要另行触发，不能替代实际 Windows 桌面验收。
+
+1. 在干净的 Windows 10/11 x64 环境，用带 Tk 的 64 位 Python 3.12 和上方锁文件命令安装，运行 `uv pip check`。记录系统、Python、Torch、TorchVision 和显卡驱动版本。
+2. 用普通账户在中文及带空格路径运行单元测试、`launcher.py --check` 和 GUI。确认默认只观察，在 100%、125%、150% 缩放下切换三种输入，检查按钮、状态栏和日志可见。
+3. 选择中文文件名的合成视频，在未授权屏幕采集时验证预览、暂停、恢复、停止、再次启动、正常播完和运行中关窗。检查错误视频、缺失模型和不可用设备提示。确认未发送画面或产生指针操作。
+4. 在 CPU FP32 和可用的 CUDA 环境分别执行[合成黑帧报告](performance.md#跨平台观察自检)，核对实际设备、精度、超时及丢帧。保留原始 JSON。若没有对应硬件，明确记录未测项。
+5. 用 `tools/build_desktop.py` 构建，将完整目录复制到另一个含中文和空格的路径，从仓库外运行应用 `--check`，检查退出码，再用打包 GUI 重复视频验收。另在可丢弃的测试副本中验证自检失败不会覆盖旧产物。
+6. 真实屏幕、DPI 换屏和 DXGI 降级只在另行获准的非敏感桌面做只观察验收。不要为回放、单测或黑帧测试开启录屏或输出权限。
 
 ### 可选远程观察
 
