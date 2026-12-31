@@ -71,7 +71,17 @@ class DesktopTests(unittest.TestCase):
 
     def check_modes(self):
         w = self.window
-        w.authorize.set(True)
+        self.assertFalse(w.build().tune.full_region)
+        w.lock_check.invoke()
+        self.assertTrue(w.build().execute)
+        self.assertTrue(w.build().tune.full_region)
+        self.assertEqual(w.start_btn.cget("text"), "启动锁定")
+        self.assertEqual(w.build().hotkey, "right_mouse")
+        w.fields["scope"][0].set(gui.CENTER_REGION)
+        self.assertFalse(w.build().tune.full_region)
+        w.check.invoke()
+        self.assertFalse(w.build().execute)
+        w.lock_check.invoke()
         w.fields["roi"][0].set("broken")
         w.start_btn.invoke()
         self.assertTrue(self.alert.called)

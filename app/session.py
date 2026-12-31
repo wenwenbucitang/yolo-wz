@@ -6,6 +6,7 @@ from threading import Condition, Event
 from server.protocol import ControlPacket, VideoPacket, now_ns
 
 from .diagnostics import Diagnostics
+from .recoil import CompensationPlan
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,12 @@ class Session:
         self.backend: tuple[str, str] | None = None
         self.degraded = False
         self.latest = None
+        self.lock_since_ns = 0
+        self.pointer_status = "仅观察"
+        self.pointer_moves = 0
+        self.compensation: CompensationPlan | None = None
+        self.compensation_result = ("等待按键", 0, (0, 0))
+        self.on_controls = False
         self.capture_fps = 0.0
         self.replay_fps = 0.0
         self.replay_total = 0
@@ -69,7 +76,15 @@ class Session:
     def _invalidate(self):
         self.cutoff = now_ns()
         self.preview = None
+        self.compensation_result = ("等待按键", 0, (0, 0))
         self.diagnostics.break_series()
+
+    def set_compensation(self, plan: CompensationPlan | None):
+        with self.condition:
+            if self.stop.is_set():
+                return
+            self.compensation = plan
+            self.compensation_result = ("等待按键", 0, (0, 0))
 
     def update(self, settings):
         with self.condition:
@@ -89,6 +104,7 @@ class Session:
             if error is not None and self.error is None:
                 self.error = error
             self.stop.set()
+            self.compensation = None
             self.preview = None
             self.diagnostics.finish()
             self.condition.notify_all()

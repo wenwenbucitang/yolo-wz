@@ -113,9 +113,14 @@ class InferencePipeline:
     def reset(self) -> None:
         """Discard temporal state on a session change, keeping the loaded model."""
         self.tracker.reset()
+        self.release_target()
+        self._last_capture_ns = None
+
+    def release_target(self) -> None:
+        """Re-select on a new hold without throwing away the tracker's current IDs."""
         self._reset_measurements()
         self._consecutive_lost = 0
-        self._active_target_id = self._last_capture_ns = None
+        self._active_target_id = None
         self._assist_weight = 0.0
 
     def run(self, packet: VideoPacket, recv_ns: int) -> ControlPacket:
@@ -238,7 +243,8 @@ class InferencePipeline:
                     dx_px = head_x - self._last_head_xy[0]
                     dy_px = head_y - self._last_head_xy[1]
                     metrics.record_value("head_jump_px", (dx_px * dx_px + dy_px * dy_px) ** 0.5)
-                self._last_head_xy = (head_x, head_y)
+        if keypoint_valid:
+            self._last_head_xy = (head_x, head_y)
 
         return ControlPacket(
             frame_id=packet.frame_id,
@@ -283,26 +289,44 @@ class InferencePipeline:
                 and track.head_confidence >= gate.min_head_conf
             )
 
+        def in_range(track):
+            point = (track.head_x, track.head_y) if track.keypoint_valid else self._last_head_xy
+            if point is None:
+                return False
+            return math.hypot(point[0] - aim_x, point[1] - aim_y) < self.config.assist_outer_radius_px
+
+        def candidates():
+            return [t for t in tracks if t.confidence >= self.config.min_box_confidence and usable(t)]
+
+        # An observable ID can have zero output weight outside the center zone.
+        # Keep it visible when alone, but never let it block an eligible replacement.
+        def replacement(track):
+            if not self.config.assist_zone_enabled or in_range(track):
+                return None
+            return self._pick_target([t for t in candidates() if in_range(t)], aim_x, aim_y)
+
         active = None
         if self._active_target_id is not None:
             for track in tracks:
                 if track.track_id == self._active_target_id:
                     if usable(track) or (
-                        self.estimator.has_state and self._consecutive_lost < self.config.lost_after_frames
+                        self.estimator.has_state
+                        and self._consecutive_lost < self.config.lost_after_frames
                     ):
-                        return track, True
+                        return replacement(track) or track, True
                     active = track
                     break
             if active is None:
                 buffered = self.tracker.get_track(self._active_target_id)
                 if buffered is not None and self._consecutive_lost < self.config.lost_after_frames:
+                    if current := replacement(buffered):
+                        return current, True
                     return buffered, False
             # Preserve the old ID until run() detects a switch and resets history.
-        candidate = self._pick_target(
-            [t for t in tracks if t.confidence >= self.config.min_box_confidence and usable(t)],
-            aim_x,
-            aim_y,
-        )
+        eligible = candidates()
+        if self.config.assist_zone_enabled:
+            eligible = [t for t in eligible if in_range(t)] or eligible
+        candidate = self._pick_target(eligible, aim_x, aim_y)
         if candidate is not None:
             return candidate, True
         # Count invalid observations, but never let a box with no head win

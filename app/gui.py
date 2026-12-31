@@ -17,8 +17,10 @@ from yaml import YAMLError
 from server.common import cfg_get, load_yaml_config
 from server.protocol import now_ns
 
+from .gui_theme import AMBER, BG, FONT, MINT, MUTED, TEXT, apply_theme
 from .local_pipeline import LocalPipelineError
 from .main import ROOT, build_run_config, parse_args, run
+from .motion_page import MotionPage
 from .platform_io import select_platform
 from .preview import pick_region, preview_image
 from .replay import VIDEO_SUFFIXES
@@ -26,10 +28,15 @@ from .session import Session, Settings
 from .tuning import TrackingOptions
 
 LOCAL, VIDEO, REMOTE = "本机屏幕", "本地视频", "远程观察"
+FULL_REGION, CENTER_REGION = "整个选区", "中心范围"
+MOUSE_KEYS = {
+    "right_mouse": "鼠标右键",
+    "left_mouse": "鼠标左键",
+    "middle_mouse": "鼠标中键",
+    "mouse4": "侧键 1",
+    "mouse5": "侧键 2",
+}
 MODELS = tuple(f"yolo26{size}-pose.pt" for size in "lms")
-BG, PANEL, FIELD, LINE = "#10141c", "#1a202b", "#262f3e", "#344155"
-TEXT, MUTED, MINT, AMBER = "#f1f5fb", "#acbbce", "#65e6c3", "#ffcc81"
-FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
 
 
 def preflight(cfg):
@@ -95,6 +102,8 @@ def _run_session(cfg, session, messages):
             )
         elif line.startswith("[network]"):
             messages.append("[网络] 发送失败，请检查连接")
+        elif line.startswith("[hotkey]"):
+            messages.append("[指针] " + ("启用键按下" if line.endswith("engaged") else "启用键松开"))
         elif line.startswith(("[replay]", "[local]", "[capture]")):
             messages.append(line)
 
@@ -105,90 +114,6 @@ def _run_session(cfg, session, messages):
         messages.append(f"[错误] {type(exc).__name__} · {_failure(cfg, exc)}")
     finally:
         session.cancel()
-
-
-def _theme(root):
-    style = ttk.Style(root)
-    style.theme_use("clam")
-    root.configure(bg=BG)
-    root.option_add("*TCombobox*Listbox.background", FIELD)
-    root.option_add("*TCombobox*Listbox.foreground", TEXT)
-    root.option_add("*TCombobox*Listbox.selectBackground", "#176351")
-    root.option_add("*TCombobox*Listbox.font", (FONT, -14))
-    style.configure(
-        ".",
-        font=(FONT, -14),
-        background=PANEL,
-        foreground=TEXT,
-        bordercolor=LINE,
-        lightcolor=PANEL,
-        darkcolor=PANEL,
-        focuscolor=MINT,
-    )
-    style.configure("TFrame", background=PANEL)
-    style.configure("TLabel", background=PANEL)
-    style.configure("Small.TLabel", font=(FONT, -12), foreground=MUTED)
-    style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=0)
-    style.configure("TNotebook.Tab", background=BG, foreground=MUTED, padding=(13, 9), borderwidth=0)
-    style.map(
-        "TNotebook.Tab",
-        background=[("selected", PANEL), ("active", FIELD)],
-        foreground=[("selected", MINT), ("active", TEXT)],
-    )
-    for key in ("TEntry", "TCombobox"):
-        style.configure(
-            key,
-            fieldbackground=FIELD,
-            background=FIELD,
-            foreground=TEXT,
-            padding=6,
-            arrowcolor=MUTED,
-            insertcolor=TEXT,
-            bordercolor=LINE,
-            lightcolor=FIELD,
-            darkcolor=FIELD,
-        )
-        style.map(
-            key,
-            fieldbackground=[("disabled", PANEL), ("readonly", FIELD)],
-            foreground=[("disabled", "#8491a3"), ("readonly", TEXT)],
-            bordercolor=[("focus", MINT)],
-            background=[("active", LINE)],
-            selectbackground=[("readonly", FIELD)],
-            selectforeground=[("readonly", TEXT)],
-        )
-    style.configure(
-        "TCheckbutton", background=PANEL, indicatorbackground=FIELD, indicatorforeground=TEXT
-    )
-    style.map(
-        "TCheckbutton",
-        background=[("active", PANEL)],
-        foreground=[("disabled", "#8594a9")],
-        indicatorbackground=[("selected", "#167962"), ("active", LINE)],
-    )
-    for name, color, ink, hover in (
-        ("TButton", FIELD, TEXT, LINE),
-        ("Start.TButton", MINT, "#0c2c25", "#8bf4d7"),
-        ("Stop.TButton", "#492731", "#ffc2c8", "#66333e"),
-    ):
-        style.configure(
-            name,
-            padding=(10, 8),
-            background=color,
-            foreground=ink,
-            anchor="center",
-            borderwidth=0,
-            relief="flat",
-            font=(FONT, -14, "bold"),
-        )
-        style.map(
-            name,
-            background=[("disabled", "#1c2330"), ("pressed", LINE), ("active", hover)],
-            foreground=[("disabled", "#778599")],
-            focuscolor=[("focus", ink)],
-        )
-    style.configure("Horizontal.TScale", troughcolor=FIELD, background=MINT, borderwidth=0)
-    style.map("Horizontal.TScale", background=[("disabled", LINE), ("active", "#91f6dc")])
 
 
 def parse_region(value):
@@ -222,7 +147,7 @@ class Window:
             ctypes.windll.user32.SetProcessDPIAware()
         root = self.root = tk.Tk()
         root.withdraw()
-        _theme(root)
+        apply_theme(root)
         root.title("YOLO WZ  ·  姿态跟踪")
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Escape>", lambda _: self.stop())
@@ -236,6 +161,7 @@ class Window:
         self.summary = tk.StringVar(value="选择输入后启动")
         self.source = tk.StringVar(value="仅观察")
         self.authorize = tk.BooleanVar(value=False)
+        self.combine = tk.BooleanVar(value=False)
         self.show_preview = tk.BooleanVar(value=False)
         self.details = tk.StringVar(value="尚无本次会话数据")
         self.still = tk.StringVar(value="请在目标静止时测量")
@@ -264,6 +190,9 @@ class Window:
         self.defaults.validate()
         self.cfg.settings()
         self._layout()
+        self.motion_page.controls.on_change = self._joint_changed
+        for sequence in ("<Enter>", "<Leave>", "<FocusIn>", "<FocusOut>"):
+            root.bind(sequence, self._pointer_surface, add="+")
         # Only ordinary form values are resettable. Never snapshot consent or the selected file.
         self.initial = {
             k: (var, var.get()) for k, (var, *_) in (self.fields | self.sliders).items() if k != "mode"
@@ -353,6 +282,8 @@ class Window:
         output = self._page("指针")
         detail = self._page("诊断")
         self.detail_page = detail
+        self.motion_page = MotionPage(self.book)
+        self.book.add(self.motion_page, text="游戏压枪")
         cfg = self.cfg
         field = self._field
         self.mode = field(base, 0, "mode", "输入来源", LOCAL, (LOCAL, VIDEO, REMOTE))
@@ -423,6 +354,14 @@ class Window:
         self.restore_btn.grid(row=5, column=1, sticky="e", pady=(8, 2))
         self.hint = ttk.Label(base, style="Small.TLabel")
         self.hint.grid(row=6, column=0, columnspan=2, sticky="w")
+        self.lock_check = ttk.Checkbutton(
+            base, text="本次启用锁定，允许在选区内移动鼠标", variable=self.authorize
+        )
+        self.lock_check.grid(row=7, column=0, columnspan=2, sticky="w", pady=(7, 0))
+        self.combine_check = ttk.Checkbutton(
+            base, text="同时启用反向补偿", variable=self.combine, command=self._joint_changed
+        )
+        self.combine_check.grid(row=8, column=0, columnspan=2, sticky="w", pady=(3, 0))
         conf = cfg_get(self.server, "model.det_conf") or cfg_get(
             self.server, "tracker.track_low_thresh", 0.10
         )
@@ -441,7 +380,9 @@ class Window:
         )
         self.reset_btn = ttk.Button(tune, text="恢复跟踪默认值", command=self._reset_tune)
         self.reset_btn.grid(row=9, column=0, columnspan=2, sticky="ew", pady=5)
-        self.check = ttk.Checkbutton(output, text="仅本次允许在区域内移动鼠标", variable=self.authorize)
+        self.check = ttk.Checkbutton(
+            output, text="本次启用锁定，允许在选区内移动鼠标", variable=self.authorize
+        )
         self.check.grid(row=0, column=0, columnspan=2, sticky="w", pady=(4, 9))
         field(
             output,
@@ -449,16 +390,11 @@ class Window:
             "key",
             "按住启用",
             cfg.hotkey,
-            ("right_mouse", "middle_mouse", "mouse4", "mouse5", "shift", "ctrl", "alt", "space"),
+            (*MOUSE_KEYS, "shift", "ctrl", "alt", "space"),
         )
         self._scale(output, 2, "speed_x", "水平速度", cfg.limits.speed_x, 0, 1, 0.01)
         self._scale(output, 4, "speed_y", "垂直速度", cfg.limits.speed_y, 0, 1, 0.01)
-        ttk.Label(
-            output,
-            text="仅本机屏幕支持指针跟随。启动后先松开再按住启用键，松开即停。按 Esc 结束会话。",
-            style="Small.TLabel",
-            wraplength=320,
-        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=12)
+        field(output, 6, "scope", "锁定范围", FULL_REGION, (FULL_REGION, CENTER_REGION))
         field(output, 7, "age", "时效上限  ms", cfg.max_control_age_ms)
         field(output, 8, "platform", "本机系统", cfg.platform, ("auto", "windows", "macos"))
         field(
@@ -468,6 +404,10 @@ class Window:
             "采集后端",
             "mss" if sys.platform == "darwin" else cfg.capture_method,
             ("mss", "dxgi", "native_dxgi") if sys.platform == "win32" else ("mss",),
+        )
+        self.pointer_info = tk.StringVar(value="将鼠标移入选区并按住启用键，松开即停。Esc 结束。")
+        ttk.Label(output, textvariable=self.pointer_info, style="Small.TLabel", width=1).grid(
+            row=10, column=0, columnspan=2, sticky="ew", pady=(6, 0)
         )
         detail.rowconfigure(0, minsize=100)
         ttk.Label(detail, textvariable=self.details, justify="left", style="Small.TLabel").grid(
@@ -499,7 +439,36 @@ class Window:
         )
         self.log.grid(row=4, column=0, columnspan=2, sticky="nsew")
         detail.rowconfigure(4, weight=1)
-        _header(root, self.summary, MUTED, 13).grid(row=3, column=0, sticky="ew", padx=18, pady=(11, 13))
+        footer = _header(root, self.summary, MUTED, 13)
+        footer.grid(row=3, column=0, sticky="ew", padx=18, pady=(11, 13))
+        self.tracking_controls = (top, actions, footer)
+        self.motion_title = tk.Frame(root, bg=BG)
+        tk.Label(self.motion_title, text="游戏压枪", bg=BG, fg=TEXT, font=(FONT, -22, "bold")).pack(
+            side="left"
+        )
+        tk.Label(self.motion_title, text="PUBG  ·  PC", bg=BG, fg=MINT, font=(FONT, -14, "bold")).pack(
+            side="right"
+        )
+        self.book.bind("<<NotebookTabChanged>>", self._show_page)
+
+    def _show_page(self, _event=None):
+        # Keep stop/pause accessible throughout any existing tracking session.
+        selected = self.book.select() == str(self.motion_page)
+        if not selected:
+            self.motion_page.leave()
+        self.motion_page.controls.set_blocked(
+            self.closing or (self.running and not self.authorize.get())
+        )
+        show_motion = selected and not self.running
+        for widget in self.tracking_controls:
+            if show_motion:
+                widget.grid_remove()
+            else:
+                widget.grid()
+        if show_motion:
+            self.motion_title.grid(row=0, column=0, sticky="ew", padx=17, pady=(14, 12))
+        else:
+            self.motion_title.grid_remove()
 
     def _state_color(self, *_):
         state = self.state.get()
@@ -539,9 +508,36 @@ class Window:
 
     def _output_label(self):
         enabled = self.mode.get() == LOCAL and self.authorize.get()
-        self.source.set("本次允许移动鼠标" if enabled else "仅观察")
+        self.source.set("锁定已启用" if enabled else "仅观察")
+        self._joint_changed()
+        self.pointer_info.set("将鼠标移入选区并按住启用键，松开即停。Esc 结束。")
+
+    def _pointer_surface(self, _event=None):
+        if self.session and self.session.compensation is not None:
+            self.session.on_controls = self.motion_page.controls._surface() != "external"
+
+    def _joint_changed(self, enabled=None):
+        panel = self.motion_page.controls
+        can_link = self.mode.get() == LOCAL and self.authorize.get() and not self.closing
+        plan = panel.plan()
+        if enabled is None:
+            enabled = self.combine.get()
+        linked = can_link and plan is not None and enabled
+        self.combine.set(linked)
+        self.combine_check.configure(
+            text=f"同时启用反向补偿  ·  {panel.gun.get()}  /  {panel.key.get()}",
+            state="normal" if can_link and plan else "disabled",
+        )
+        panel.set_linked(linked if can_link else None)
+        self.start_btn.configure(text="启动联动" if linked else "启动锁定" if can_link else "启动跟踪")
+        if self.session:
+            selected = plan if linked else None
+            if selected != self.session.compensation:
+                self.session.set_compensation(selected)
+                self._pointer_surface()
 
     def sync(self):
+        self._show_page()
         mode = self.mode.get()
         remote, video = mode == REMOTE, mode == VIDEO
         for panel, visible in (
@@ -572,7 +568,7 @@ class Window:
                 enabled &= remote
             elif key in ("roi", "platform", "method"):
                 enabled &= not video
-            elif key == "key":
+            elif key in ("key", "scope"):
                 enabled &= mode == LOCAL
             elif key not in ("age", "mode"):
                 enabled &= not remote
@@ -586,6 +582,7 @@ class Window:
             (self.stop_btn, active),
             (self.pause_btn, active),
             (self.check, idle and mode == LOCAL),
+            (self.lock_check, idle and mode == LOCAL),
             (self.pick_btn, idle and not video),
             (self.center_btn, idle and not video),
             (self.browse_btn, idle and video),
@@ -636,6 +633,7 @@ class Window:
                 int(f["count"]),
                 float(f["memory"]) / 1000,
                 float(f["lead"]),
+                full_region=common.execute and f["scope"] == FULL_REGION,
             )
         except ValueError as exc:
             raise ValueError("请检查时效、端口和跟踪参数，端口和头点数需为整数") from exc
@@ -653,6 +651,8 @@ class Window:
     def start(self):
         if self.running or self.closing:
             return
+        if self.motion_page.controls.linked is None:
+            self.motion_page.controls.stop()
         try:
             cfg = self.build()
             preflight(cfg)
@@ -669,6 +669,9 @@ class Window:
                 check_screen_permission(request=True)
             self.display_age_ns = cfg.max_control_age_ms * 1e6
             session = Session(cfg.settings())
+            if cfg.execute and self.combine.get():
+                session.set_compensation(self.motion_page.controls.plan())
+                session.on_controls = self.motion_page.controls._surface() != "external"
             session.preview_enabled = self.show_preview.get() and cfg.local_enabled
             worker = Thread(
                 target=_run_session, args=(cfg, session, self.messages), name="capture", daemon=True
@@ -696,6 +699,7 @@ class Window:
             self.sync()
 
     def stop(self):
+        self.motion_page.controls.stop()
         if self.running:
             self.session.cancel()
             self.authorize.set(False)
@@ -794,9 +798,25 @@ class Window:
             return
         if s.paused:
             self.summary.set("已暂停 · 恢复后等待新画面")
+            if self.authorize.get():
+                self.source.set("锁定已暂停")
+            if s.compensation:
+                self.motion_page.controls.show_link_result(("已暂停", 0, (0, 0)))
             return
         if not s.ready:
             return
+        if self.authorize.get():
+            key = self.fields["key"][0].get()
+            key = MOUSE_KEYS.get(key, key)
+            status = f"请按住{key}" if s.pointer_status == "等待按键" else s.pointer_status
+            if s.compensation:
+                self._pointer_surface()
+                result = s.compensation_result
+                if self.book.select() == str(self.motion_page):
+                    self.motion_page.controls.show_link_result(result)
+                status += " · " + ("补偿中" if result[0] == "补偿中" else "联动")
+            self.source.set(status)
+            self.pointer_info.set(f"{key}  ·  {status}  ·  已发送 {s.pointer_moves} 次移动")
         state = "运行中 · 已降级" if s.degraded else "运行中"
         if self.state.get() != state:
             self.state.set(state)

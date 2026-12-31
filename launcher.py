@@ -6,6 +6,11 @@ import sys
 
 def main():
     multiprocessing.freeze_support()
+    if sys.argv[1:] == ["--motion"]:
+        from app.motion_page import main as motion_main
+
+        motion_main()
+        return
     try:
         from app.gui import Window, preflight
     except ImportError as exc:
@@ -18,6 +23,8 @@ def main():
         window = Window(hidden=True)
         try:
             window.root.update_idletasks()
+            if not window.motion_page.controls.profiles:
+                raise RuntimeError("Missing or invalid configs/pubg_ar.json")
             cfg = window.build()
             preflight(cfg)
         finally:

@@ -38,7 +38,7 @@ class AimContext:
 
     The executor uses this to convert the server's head_x/head_y (which live
     in the captured ROI image, origin at the ROI top-left) into absolute
-    screen coordinates that `SetCursorPos` can consume.
+    screen coordinates for the native pointer adapter.
     """
 
     roi_x: float
@@ -348,11 +348,12 @@ class AimSelector:
 class CursorExecutor:
     """The control thread owns the planner. Revalidate scope at every OS write."""
 
-    def __init__(self, limits, pointer, roi, session, max_age_ms):
+    def __init__(self, limits, pointer, roi, session, max_age_ms, *, combined=None):
         self.limits = limits
         self.pointer = pointer
         self.roi = roi
         self.session = session
+        self.combined = combined
         self.max_age_ns = max_age_ms * 1e6
         self._planner = FollowPlanner(limits)
         self._selector = AimSelector(limits)
@@ -360,6 +361,7 @@ class CursorExecutor:
         self.stop()
 
     def apply(self, control):
+        self.session.pointer_status = "等待有效目标"
         if not control.valid or control.mode != "track":
             self.stop()
             return
@@ -369,11 +371,13 @@ class CursorExecutor:
         self._capture = control.timestamp_capture_ns
         if control.keypoint_valid:
             if not (0 <= control.head_x < self.roi.w and 0 <= control.head_y < self.roi.h):
+                self.session.pointer_status = "目标在选区外"
                 self.stop()
                 return
             self._measurement = self._capture
             self._base_horizon_ms = getattr(control, "pred_horizon_ms", 0.0)
         if not self._fresh():
+            self.session.pointer_status = "等待新测量"
             self.stop()
             return
         now = time.perf_counter()
@@ -407,23 +411,42 @@ class CursorExecutor:
 
     def _step_toward(self, target_x, target_y, now, gain):
         if not self._fresh() or not self.roi.contains(target_x, target_y) or not 0 < gain <= 1:
+            self.session.pointer_status = "超出中心范围" if gain == 0 else "等待区内新测量"
             self._planner.reset()
             self._coast_basis = None
             return
         x, y = self.pointer.position()
         if not self.roi.contains(x, y):
+            self.session.pointer_status = "请将鼠标移入选区"
             self.stop()
             return
         settings = self.session.settings
+        mixing = self.combined is not None and self.combined.plan is not None
+        if mixing:
+            target_x, target_y = self.combined.adjust(target_x, target_y)
         self.limits.speed_x, self.limits.speed_y = settings.speed_x, settings.speed_y
         dx, dy = self._planner.plan(target_x - x, target_y - y, now, gain)
-        if not (dx or dy) or not self.roi.contains(x + dx, y + dy):
+        if not (dx or dy):
+            if not settings.speed_x and not settings.speed_y:
+                self.session.pointer_status = "指针速度为零"
+            elif math.hypot(target_x - x, target_y - y) <= self.limits.deadzone_exit_px:
+                self.session.pointer_status = "已对齐"
+            else:
+                self.session.pointer_status = "等待有效位移"
+            return
+        if not self.roi.contains(x + dx, y + dy):
+            self.session.pointer_status = "终点在选区外"
+            return
+        if mixing:
+            self.combined.stage(x + dx, y + dy, settings, self._fresh)
             return
         with self.session.condition:
             if self.pointer.escape():
                 self.session.cancel()
             elif self.pointer.held() and self._fresh() and settings is self.session.settings:
                 self.pointer.move(x + dx, y + dy)
+                self.session.pointer_moves += 1
+                self.session.pointer_status = "锁定跟随中"
 
     def _residual_lead_s(self, control: ControlPacket) -> float:
         """Align predictions with application time on the client clock.

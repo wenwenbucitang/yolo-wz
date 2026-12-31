@@ -13,6 +13,7 @@ class TrackingOptions:
     min_visible_head_keypoints: int
     visibility_memory_s: float
     latency_comp_ms: float
+    full_region: bool = False
 
     @classmethod
     def from_config(cls, cfg):
@@ -37,6 +38,9 @@ class TrackingOptions:
 
     def apply(self, args):
         self.validate()
+        if self.full_region:
+            # The cursor executor still enforces the selected desktop rectangle.
+            args.assist_zone_enabled = False
         if self.min_visible_head_keypoints > len(args.head_keypoints):
             raise ValueError("最少头点数超过配置中的可用头点数量")
         if args.tracker_type == "bytetrack":

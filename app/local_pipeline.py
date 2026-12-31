@@ -68,6 +68,7 @@ class LocalPipelineTransport:
         session = self._session
         next_log = time.monotonic() + self._metrics_interval_s
         cutoff = 0
+        lock_since = 0
         overdue = 0
         limit = self._max_frame_age_ms * 1e6
         initial_conf = getattr(self._pipeline.detector, "det_conf", None)
@@ -86,6 +87,12 @@ class LocalPipelineTransport:
                 if cutoff != cutoff_before:
                     self._pipeline.reset()
                     cutoff = cutoff_before
+                # Only the inference owner mutates selection state, on the first fresh
+                # frame after an engagement. A queued pre-press frame cannot consume it.
+                requested = session.lock_since_ns
+                if lock_since < requested <= ts:
+                    self._pipeline.release_target()
+                    lock_since = requested
                 if initial_conf is not None:
                     self._pipeline.detector.det_conf = session.settings.conf or initial_conf
                 control = self._pipeline.run(packet, packet.timestamp_client_send_ns)

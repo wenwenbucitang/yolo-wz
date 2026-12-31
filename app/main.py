@@ -13,6 +13,7 @@ from server.common import MetricsRegistry, cfg_get, cfg_resolve, load_yaml_confi
 from server.protocol import ControlPacket, now_ns
 
 from .capture import Roi, ScreenCapture
+from .combined import CombinedMotion
 from .executor import CursorExecutor, DryRunExecutor, ExecutorLimits
 from .pacing import FramePacer, timer_resolution
 from .platform_io import make_pointer, select_platform
@@ -302,14 +303,21 @@ def run(cfg: RunConfig, stop_event=None, log=print, *, session=None):
         if session.stop.is_set():
             return
         pointer = make_pointer(host, cfg.hotkey) if cfg.execute else None
+        # A press during model warm-up is a new press if we saw the key up at launch.
+        released = pointer is not None and not pointer.held()
         limits = replace(
             cfg.limits, coast_max_ms=min(cfg.limits.coast_max_ms, max(0, cfg.watchdog_ms - 10))
         )
-        executor = (
-            CursorExecutor(limits, pointer, capture.roi, session, cfg.max_control_age_ms)
-            if pointer
-            else DryRunExecutor()
-        )
+        combined = None
+        if pointer:
+            combined = CombinedMotion(session, pointer, capture.roi, lambda key: make_pointer(host, key))
+            # Observe a released compensation key before the same warm-up as the lock key.
+            combined.begin()
+            executor = CursorExecutor(
+                limits, pointer, capture.roi, session, cfg.max_control_age_ms, combined=combined
+            )
+        else:
+            executor = DryRunExecutor()
         metrics = MetricsRegistry(CLIENT_METRICS) if cfg.metrics_interval_s > 0 else None
         loop = ControlLoop(
             executor,
@@ -329,6 +337,7 @@ def run(cfg: RunConfig, stop_event=None, log=print, *, session=None):
         thread = threading.Thread(
             target=_control_exec_loop,
             args=(loop, transport, session, pointer),
+            kwargs={"initially_released": released, "combined": combined},
             name="control",
             daemon=True,
         )
@@ -499,8 +508,17 @@ class ControlLoop:
                     coast()
 
 
-def _control_exec_loop(loop, transport, session, pointer=None, poll_timeout_s=0.008):
-    armed = False
+def _control_exec_loop(
+    loop,
+    transport,
+    session,
+    pointer=None,
+    poll_timeout_s=0.008,
+    *,
+    initially_released=False,
+    combined=None,
+):
+    armed = initially_released
     cutoff = session.cutoff
     pressed_since = 0
     try:
@@ -524,8 +542,12 @@ def _control_exec_loop(loop, transport, session, pointer=None, poll_timeout_s=0.
                 if not held:
                     armed = True
                     pressed_since = 0
+                    session.pointer_status = "等待按键"
+                elif not armed:
+                    session.pointer_status = "请先松开启用键"
                 elif armed and not pressed_since:
-                    pressed_since = current
+                    pressed_since = session.lock_since_ns = current
+                    session.pointer_status = "等待新画面"
                 held = held and armed
             else:
                 held = True
@@ -534,7 +556,16 @@ def _control_exec_loop(loop, transport, session, pointer=None, poll_timeout_s=0.
             ):
                 control = None
             previous_frame = loop.last_applied_frame
+            if combined is not None:
+                combined.begin()
             loop.tick(control, held, current, transport.last_control_ts_ns)
+            if combined is not None:
+                combined.commit()
+            if pointer and held:
+                if control and not loop.output_active:
+                    session.pointer_status = "等待有效目标"
+                elif not control and not loop.output_active and current - pressed_since > 250_000_000:
+                    session.pointer_status = "无新结果或超时"
             if control and control.frame_id > previous_frame:
                 end = now_ns()
                 loop.record_decision(control, end)

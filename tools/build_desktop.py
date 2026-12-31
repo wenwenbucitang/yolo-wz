@@ -75,7 +75,7 @@ def build(work):
     for pattern in ("_C*.so", "_C*.pyd", "image*.so", "image*.pyd"):
         for extension in torchvision.glob(pattern):
             cmd += ["--add-binary", f"{extension}{os.pathsep}torchvision"]
-    for filename in ("client.yaml", "server.yaml"):
+    for filename in ("client.yaml", "server.yaml", "pubg_ar.json"):
         cmd += ["--add-data", f"{ROOT / 'configs' / filename}{os.pathsep}configs"]
     for size in "lms":
         model = ROOT / "model" / f"yolo26{size}-pose.pt"

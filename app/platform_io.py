@@ -32,7 +32,9 @@ def _graphics():
         ("CGEventSourceKeyState", c.c_bool, [c.c_int, c.c_uint16]),
         ("CGEventCreate", c.c_void_p, [c.c_void_p]),
         ("CGEventGetLocation", _Point, [c.c_void_p]),
-        ("CGWarpMouseCursorPosition", c.c_int, [_Point]),
+        ("CGEventCreateMouseEvent", c.c_void_p, [c.c_void_p, c.c_uint32, _Point, c.c_uint32]),
+        ("CGEventSetIntegerValueField", None, [c.c_void_p, c.c_uint32, c.c_int64]),
+        ("CGEventPost", None, [c.c_uint32, c.c_void_p]),
     ):
         fn = getattr(cg, name)
         fn.restype, fn.argtypes = ret, args
@@ -86,8 +88,41 @@ class MacPointer:
             self.release(event)
 
     def move(self, x, y):
-        if self.cg.CGWarpMouseCursorPosition(_Point(x, y)):
-            raise OSError("CGWarpMouseCursorPosition failed")
+        # A cursor warp alone does not deliver a mouse-moved event to the window.
+        current_x, current_y = self.position()
+        self._post_move(x, y, x - current_x, y - current_y)
+
+    def move_relative(self, dx, dy):
+        x, y = self.position()
+        self._post_move(x + dx, y + dy, dx, dy)
+
+    def _post_move(self, x, y, dx, dy):
+        # kCGEventMouseMoved with a location for the desktop and deltas for relative clients.
+        event = self.cg.CGEventCreateMouseEvent(None, 5, _Point(x, y), 0)
+        if not event:
+            raise OSError("CGEventCreateMouseEvent failed")
+        try:
+            self.cg.CGEventSetIntegerValueField(event, 4, dx)  # kCGMouseEventDeltaX
+            self.cg.CGEventSetIntegerValueField(event, 5, dy)  # kCGMouseEventDeltaY
+            self.cg.CGEventPost(0, event)
+        finally:
+            self.release(event)
+
+
+class _MouseInput(c.Structure):
+    _fields_ = [
+        ("dx", c.c_int32),
+        ("dy", c.c_int32),
+        ("mouseData", c.c_uint32),
+        ("dwFlags", c.c_uint32),
+        ("time", c.c_uint32),
+        ("dwExtraInfo", c.c_size_t),
+    ]
+
+
+class _MousePacket(c.Structure):
+    # MOUSEINPUT is the largest member of the Windows INPUT union.
+    _fields_ = [("type", c.c_uint32), ("mi", _MouseInput)]
 
 
 class WindowsPointer:
@@ -110,7 +145,21 @@ class WindowsPointer:
         return self.point.x, self.point.y
 
     def move(self, x, y):
-        if not self.api.SetCursorPos(x, y):
+        # Absolute SendInput uses a 16-bit coordinate grid across the virtual
+        # desktop. Aim at pixel centers, including on displays left of the primary.
+        left, top, width, height = (self.api.GetSystemMetrics(i) for i in (76, 77, 78, 79))
+        if not (left <= x < left + width and top <= y < top + height):
+            raise OSError("Pointer destination outside the virtual desktop")
+        nx = ((x - left) * 65536 + 32768) // width
+        ny = ((y - top) * 65536 + 32768) // height
+        self._send(nx, ny, 0x0001 | 0x4000 | 0x8000)  # MOVE | VIRTUALDESK | ABSOLUTE
+
+    def move_relative(self, dx, dy):
+        self._send(dx, dy, 0x0001)  # MOUSEEVENTF_MOVE
+
+    def _send(self, dx, dy, flags):
+        packet = _MousePacket(0, _MouseInput(dx, dy, 0, flags, 0, 0))
+        if self.api.SendInput(1, c.byref(packet), c.sizeof(packet)) != 1:
             raise c.WinError()
 
 

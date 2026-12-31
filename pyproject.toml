@@ -34,7 +34,7 @@ build-backend = "setuptools.build_meta"
 packages = ["app", "server", "configs"]
 
 [tool.setuptools.package-data]
-configs = ["*.yaml"]
+configs = ["*.yaml", "pubg_ar.json"]
 
 [tool.ruff]
 line-length = 105
